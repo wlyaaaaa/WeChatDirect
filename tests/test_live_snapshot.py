@@ -80,3 +80,11 @@ class LiveSnapshotTests(unittest.TestCase):
             live.write_snapshot(root, verify=True)
             opens = [a["open"] for a in live.load(root / "live.owner.json")["artifacts"] if a["kind"] == "archive"]
             self.assertEqual(opens, [dict(source="wechat.contacts", path="secondary/contact-next/context.md")])
+            legacy = live.load(new_archive / "manifest.json")
+            for key in ("senderIdentityVersion", "senderIdentityUnrecheckedRetainedCount", "manifestSha256"):
+                del legacy[key]
+            legacy["manifestSha256"] = cli._sha256(cli._canonical_bytes(legacy))
+            cli._write_json_atomic(new_archive / "manifest.json", legacy)
+            live.write_snapshot(root)
+            self.assertEqual(live.load(root / "live.snapshot.json")["metrics"]["identity_coverage"],
+                "2 份档案里 1 份按新版核对过说话人，另 1 份等下次点名同步再核；没核对就保留的消息 0 条")

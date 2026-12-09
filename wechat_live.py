@@ -81,7 +81,7 @@ def measure_size(repo, companion):
 
 
 def write_snapshot(root, *, verify=False, public_copy=None, companion=None, owner_output=None):
-    from wechat_cli import _verify_export_result, _write_json_atomic
+    from wechat_cli import SENDER_IDENTITY_VERSION, _verify_export_result, _write_json_atomic
     root = Path(root)
     if not root.is_dir():
         raise ValueError("live_export_root_unavailable")
@@ -194,7 +194,16 @@ def write_snapshot(root, *, verify=False, public_copy=None, companion=None, owne
         verification_note=None if complete else "档案尚未检查或检查后文件已变；按需运行 live-snapshot --verify",
         artifacts=[a for a in base.get("artifacts", []) if a["kind"] != "archive"])
     data.pop("receipt_at", None)
-    data["metrics"]["identity_coverage"] = f"{len(rows)-totals['retained_known']} 份未登记新版；已登记保留数合计 {totals['retained']} 条"
+    checked_retained = [row["senderIdentityUnrecheckedRetainedCount"] for row in rows
+                        if row["senderIdentityVersion"] == SENDER_IDENTITY_VERSION]
+    checked = len(checked_retained)
+    pending = len(rows) - checked
+    coverage = f"{len(rows)} 份档案里 {checked} 份按新版核对过说话人"
+    if pending:
+        coverage += f"，另 {pending} 份等下次点名同步再核"
+    if (checked or not rows) and all(type(count) is int for count in checked_retained):
+        coverage += f"；没核对就保留的消息 {sum(checked_retained)} 条"
+    data["metrics"]["identity_coverage"] = coverage
     if companion:
         data["size"] = measure_size(repo, companion)
     if verify:

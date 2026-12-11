@@ -167,6 +167,8 @@ wechat-direct changes --account primary --since "2026-09-01T00:00:00+08:00" --un
 
 `complete=true` 只表示当前 `SessionTable` 的候选发现已完整返回，`completeScope` 会明确这一主语。它不代表所有历史变化都已检测：已从当前表消失的会话、旧消息后来补入或撤回、正文修改和标签历史都不能由这个命令证明；这些限制写在 `discovery.historicalChangeDetection`。会话项只包含账号、稳定 `nativeId`、当前标签、类型、最后时间、隐藏状态和可读的缺口字段。
 
+月度采集按要求的北京时间截止。首次采集早于当天收尾时，从原截止接续至新的固定截止，另存增量阅读包。会话最近时间只说明有活动，群聊 `--self-only` 取回为空且分页结束时，只说明所查范围内没有本人或发送者未定的消息。遇到 `SessionMessageDatabaseMissingError` 按[恢复说明](RECOVERY.md#会话元数据仍在消息不可读取)保留缺口和旧读位。
+
 ### `export-context`：给 AI 和其他项目的阅读包
 
 ```powershell
@@ -234,6 +236,8 @@ wechat-direct media-open --account primary --locator "<media-locator>" --output 
 到截止仍未下载完时，`imageDownload.reason=native_image_download_timeout`、`backgroundPending=true`，先交缩略图；原生任务留在子进程内按上游保护完成或放弃，不强行掐断或卸载。同账号、同聊天、同消息已有后台下载时共用它，不重复下载。后台完成后正常图写入现有索引，稍后再读这张图直接命中；后台失败则下次显式读取可重新尝试。正常图已写入、只是连接收尾还在进行时，仍交正常图，附 `cleanup.status=pending`。子进程无常驻服务、端口或队列，正常收尾后自行退出；上游原生调用或收尾异常卡住时，前台仍按截止返回。
 
 `--local-only` 只读本机和已有助手索引，不触发临时下载。`context`、导出及实时会话 reader 也不触发这次下载：只有缩略图时，`context` 标 `only_thumbnail_local` 并给出需要登录的 `standardDownload` 提示；实时会话继续用自己的连接下载。最终只能交缩略图时，`media-open` 回执为 `status=partial`、`quality=thumbnail`，说明只能看出大致内容、看不清小字和细节；`nextAction=use_thumbnail_for_gist_and_tell_owner` 要求 AI 用缩略图判断大意，并在回复中告诉本人这次看的是缩略图。后台仍在下载时，警示另说明“下完后再读这张图就是正常图”，`imageDownload.nextAction` 提示稍后再读。连缩略图都未取得时保留 `image_not_stored_locally`。
+
+对于视频，优先用 `hardlink.db` 和原生 MD5 核对可播放的完整文件。只能按同一条视频的原生文件名找到本机 JPEG 缩略图时，`media-open` 交付 JPEG，返回 `status=partial`、`kind=video`、`reason=only_video_thumbnail_local`，`view.path` 指向实际画面。内容摘要限于这帧可见的画面，动作、声音和时序仍有缺口。临时下载入口只支持图片，缩略图回执不会触发视频下载。阅读包或保全包里的缩略图计入已保存文件，包状态仍为 `partial`，`delivery.gapKinds.media_thumbnail_only` 另计缺原件的条目。
 
 目标输出必须不存在，包括发布前被另一进程创建的情况。图片会交付标准可读格式，表情保留静态或动画；语音普通调用保留 SILK，`--voice-wav` 使用上文的 Python 3.11 + `pilk` 派生 WAV。stdout 回执给出实际类型、质量、来源、字节数和 SHA-256。
 

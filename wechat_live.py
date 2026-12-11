@@ -161,7 +161,7 @@ def write_snapshot(root, *, verify=False, public_copy=None, companion=None, owne
             account=m.get("account")))
     complete = all(checks) and len(checks) == len(rows)
     passed = sum(c.get("result", {}).get("status") == "success" for c in checks)
-    gap_labels = dict(only_thumbnail_local="只有缩略图", remote_not_requested="没取远端",
+    gap_labels = dict(only_thumbnail_local="只有缩略图", only_video_thumbnail_local="只有视频缩略图", remote_not_requested="没取远端",
         local_wxgf_conversion_unavailable="格式转换不了", image_not_stored_locally="图没存本地",
         native_media_missing_or_unreadable="原生媒体缺失或不可读")
     receipt_at = stamp(max(receipts)) if receipts else None

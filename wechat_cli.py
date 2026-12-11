@@ -1685,6 +1685,7 @@ def _finalize_package_delivery(context: dict[str, Any]) -> None:
             "media_not_opened",
             "media_not_openable",
             "media_unavailable",
+            "media_thumbnail_only",
             "voice_decode_failed",
         }
     ]
@@ -1705,6 +1706,8 @@ def _finalize_package_delivery(context: dict[str, Any]) -> None:
                         or "not_available",
                     }
                 )
+            elif media.get("quality") == "thumbnail":
+                gaps.append({"kind": "media_thumbnail_only", **identity, "reason": _media_gap_reason(media)})
             if media.get("voiceWavGap"):
                 gaps.append(
                     {
@@ -2022,7 +2025,8 @@ def command_media_open(args: argparse.Namespace) -> int:
                 resolved.update(quality=media.quality, mimeType=media.mime_type, materializationSource=media.source)
         if data is None:
             raise open_error or MediaNotOpenableError("image_not_stored_locally")
-        visual = resolved.get("kind") in {"image", "emoji"}
+        video_thumbnail = resolved.get("kind") == "video" and resolved.get("quality") == "thumbnail"
+        visual = resolved.get("kind") in {"image", "emoji"} or video_thumbnail
         if visual:
             output = _output_matching_content(output, data, resolved.get("kind"))
             if output.exists():
@@ -2083,6 +2087,10 @@ def command_media_open(args: argparse.Namespace) -> int:
                 receipt["warning"] += "正常图还在后台下载，下完后再读这张图就是正常图。"
         if resolved.get("kind") == "image":
             receipt["elapsedSeconds"] = round(time.monotonic() - started, 3)
+        if video_thumbnail:
+            receipt.update(status="partial", format="thumbnail", reason="only_video_thumbnail_local",
+                warning="只有视频缩略图，无法判断动作、声音或完整内容。",
+                nextAction="use_thumbnail_for_gist_and_tell_owner")
     sys.stdout.buffer.write(_canonical_bytes(receipt))
     return 0
 
@@ -3111,7 +3119,9 @@ def _quote_context_line(
 
 def _media_gap_reason(media: Mapping[str, Any]) -> str | None:
     if media.get("exportStatus") == "available_local":
-        return "only_thumbnail_local" if media.get("quality") == "thumbnail" else None
+        if media.get("quality") != "thumbnail":
+            return None
+        return "only_video_thumbnail_local" if media.get("kind") == "video" else "only_thumbnail_local"
     if media.get("exportGap"):
         return str(media["exportGap"])
     if media.get("requiresNetwork"):
@@ -3157,7 +3167,8 @@ def _media_context_lines(
             else:
                 lines.append(f"  [{label}]({normalized})")
             if media.get("quality") == "thumbnail":
-                lines.append("  [仅保留缩略图，正常图片尚未保留；细节不完整。]")
+                lines.append("  [仅保留视频缩略图，缺少可播放原件。]" if kind == "video"
+                             else "  [仅保留缩略图，正常图片尚未保留；细节不完整。]")
         else:
             reason = _media_gap_reason(media)
             detail = {

@@ -1487,20 +1487,24 @@ def _native_voice_transcript(value: object) -> str | None:
         return None
 
 
-def _native_image_stem(value: object) -> str | None:
+def _native_packed_stem(value: object, outer_field: int, name_field: int) -> str | None:
     if not isinstance(value, (bytes, bytearray, memoryview)):
         return None
     try:
-        images = [f for f in _protobuf_fields(bytes(value)) if f[0] == 3]
-        if len(images) != 1 or images[0][1] != 2:
+        entries = [f for f in _protobuf_fields(bytes(value)) if f[0] == outer_field]
+        if len(entries) != 1 or entries[0][1] != 2:
             return None
-        names = [f for f in _protobuf_fields(images[0][2]) if f[0] == 4]
+        names = [f for f in _protobuf_fields(entries[0][2]) if f[0] == name_field]
         if len(names) == 1 and names[0][1] == 2:
             name = names[0][2].decode("ascii")
             return name.lower() if re.fullmatch(r"[0-9a-fA-F]{32}", name) else None
     except (ValueError, UnicodeError):
         pass
     return None
+
+
+def _native_image_stem(value: object) -> str | None:
+    return _native_packed_stem(value, 3, 4)
 
 
 def _message_content_projection(
@@ -3285,6 +3289,12 @@ class DirectWeChatReader:
         expected_type = {"image": 3, "emoji": 47, "video": 43, "file": 49}.get(kind)
         if _base_message_type(row["local_type"]) != expected_type:
             return None
+        stem = None
+        if "create_time" in row.keys() and row["create_time"] is not None:
+            if kind == "image":
+                stem = _native_image_stem(row["packed_info_data"])
+            elif kind == "video":
+                stem = _native_packed_stem(row["packed_info_data"], 4, 8)
         bodies, _, _ = _message_payload_texts(row)
         candidates: list[dict[str, str]] = []
         tag = {"image": "img", "emoji": "emoji", "video": "videomsg", "file": "appmsg"}[
@@ -3316,34 +3326,39 @@ class DirectWeChatReader:
                     node.findtext("appattach/md5") or node.findtext("md5") or ""
                 )
                 attributes["fileName"] = node.findtext("title") or ""
-            if re.fullmatch(r"[0-9a-fA-F]{32}", attributes.get("md5", "")) or (
-                kind == "image" and _native_image_stem(row["packed_info_data"])
-            ):
+            if re.fullmatch(r"[0-9a-fA-F]{32}", attributes.get("md5", "")) or stem:
                 attributes["md5"] = attributes.get("md5", "").lower()
                 candidates.append(attributes)
         if not candidates or len({item["md5"] for item in candidates}) != 1:
             return None
-        if kind == "image":
-            stem = _native_image_stem(row["packed_info_data"])
-            if stem and "create_time" in row.keys():
-                candidates[0].update(fileStem=stem, createTime=str(row["create_time"]))
+        if stem:
+            candidates[0].update(fileStem=stem, createTime=str(row["create_time"]))
         return candidates[0]
 
     def _native_media_paths(self, payload, attributes):
         kind = str(payload["kind"])
         paths = self._hardlink_media_paths(attributes["md5"], kind) if re.fullmatch(r"[0-9a-f]{32}", attributes["md5"]) else []
-        if kind != "image":
+        if kind not in {"image", "video"}:
             return paths
         root = self._storage.parent.resolve()
-        chat = root / "msg" / "attach" / str(payload["message_table"])[4:].lower()
+        if kind == "video":
+            chat = root / "msg" / "video"
+        else:
+            chat = root / "msg" / "attach" / str(payload["message_table"])[4:].lower()
         standard = "standard" if attributes.get("hdlength") not in {None, "", "0", attributes.get("length")} else "original"
         exact = []
         if attributes.get("fileStem"):
             try:
                 stamp = datetime.fromtimestamp(int(attributes["createTime"]), timezone.utc)
                 months = sorted({(stamp + timedelta(hours=h)).strftime("%Y-%m") for h in (-12, 14)})
-                for suffix, quality in (("_h.dat", "original"), (".dat", standard), ("_t.dat", "thumbnail")):
-                    exact.extend((chat / month / "Img" / (attributes["fileStem"] + suffix), quality) for month in months)
+                if kind == "video":
+                    exact = [
+                        (chat / month / (attributes["fileStem"] + "_thumb.jpg"), "thumbnail")
+                        for month in months
+                    ]
+                else:
+                    for suffix, quality in (("_h.dat", "original"), (".dat", standard), ("_t.dat", "thumbnail")):
+                        exact.extend((chat / month / "Img" / (attributes["fileStem"] + suffix), quality) for month in months)
             except (ValueError, OverflowError, OSError):
                 pass
         result = {}
@@ -3530,6 +3545,10 @@ class DirectWeChatReader:
                 data = path.read_bytes()
             except OSError:
                 continue
+            if kind == "video" and quality == "thumbnail":
+                if _verify_pillow_visual(data) == ("image/jpeg", "jpg"):
+                    return LocalMedia(data, path.name, "image/jpeg", quality, "local_video_thumbnail")
+                continue
             if kind == "image":
                 aes_key, xor_key = self._media_keys
                 data = decode_wechat_dat(data, aes_key=aes_key, xor_key=xor_key)
@@ -3580,7 +3599,7 @@ class DirectWeChatReader:
                             "size": len(helper.payload), "materializationSource": helper.source}
                 if paths:
                     path, quality = paths[0]
-                    return {
+                    result = {
                         "openable": None,
                         "materializable": True,
                         "requiresNetwork": False,
@@ -3591,10 +3610,15 @@ class DirectWeChatReader:
                         "quality": quality,
                         "cachedBytes": path.stat().st_size,
                         "materializationSource": "local",
-                        **({"resolution_gap": "only_thumbnail_local",
-                            "standardDownload": {"command": "media-open", "requiresLogin": True, "requiresNetwork": True}}
-                           if payload.get("kind") == "image" and quality == "thumbnail" else {}),
                     }
+                    if quality == "thumbnail":
+                        if payload.get("kind") == "video":
+                            result["resolution_gap"] = "only_video_thumbnail_local"
+                        else:
+                            result.update(resolution_gap="only_thumbnail_local", standardDownload={
+                                "command": "media-open", "requiresLogin": True, "requiresNetwork": True,
+                            })
+                    return result
                 if payload.get("kind") == "image":
                     return {"openable": False, "open_status": "not_openable", "processing_state": "unprocessed",
                             "resolution_gap": "image_not_stored_locally"}

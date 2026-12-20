@@ -158,10 +158,13 @@ wechat-direct alias remove --name "<称呼>" --account primary --native-id "<nat
 
 ```powershell
 wechat-direct changes --account both --since "2026-09-01T00:00:00+08:00"
+wechat-direct changes --account both --check-login --since "2026-09-01T00:00:00+08:00"
 wechat-direct changes --account primary --since "2026-09-01T00:00:00+08:00" --until "2026-09-08T12:00:00+08:00"
 ```
 
 这个只读命令为后续阅读选择会话，不读取或返回消息正文，也不会复制数据库。`--account` 必须明确为 `primary`、`secondary` 或 `both`；使用 `both` 时，结果的 `accounts.primary` 与 `accounts.secondary` 完全分列，并各自带现有账号身份承诺。
+
+加 `--check-login` 后，每个账号另有 `loginStatus`。用现有账号绑定只读检查，过程不连接原生桥。`logged_in` 表示已登录，`login_required` 表示绑定账号未就绪，`unknown` 表示无法确认。三种状态都可以继续读取本机已有内容。登录成功后旧消息可能还在补入，后续按阅读位置再查一次会话变化。
 
 调用开始时会固定并回显 `discovery.requestedWindow.untilS`。每个账号返回所有当前 `SessionTable` 中 `lastTimestamp >= since` 的候选，以及所有时间未知的会话；不会以条数截断。隐藏群同样保留。读取期间如果一个会话的当前最后时间已经晚于 `untilS`，它仍会以 `timestampState=observed_after_until` 返回，避免因为扫描后新消息而漏掉可能需要按原时间窗阅读的会话。消费方应继续用该固定 `untilS` 对选中的会话读取正文。
 

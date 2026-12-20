@@ -576,6 +576,18 @@ def _changes_account_result(
     }
 
 
+def _changes_login_status(config, label: str) -> str:
+    """Check the bound account without starting a helper service or a bridge."""
+    try:
+        import wechat_helper as helper
+        with redirect_stdout(sys.stderr):
+            session = _paced_session(helper, SimpleNamespace(account=label, helper_config=None), config)
+            return "logged_in" if session.login_ready() else "login_required"
+    except Exception:
+        # Optional helper unavailable: local session metadata is still useful.
+        return "unknown"
+
+
 def command_changes(args: argparse.Namespace) -> int:
     """Discover complete current session candidates for a bounded time window."""
 
@@ -588,6 +600,9 @@ def command_changes(args: argparse.Namespace) -> int:
         raise ProductError("changes_until_after_snapshot_cutoff")
 
     config = _read_config(_resolve_config_path(getattr(args, "config", None)))
+    check_login = getattr(args, "check_login", False)
+    if check_login:
+        _check_personal_access()
     selected_accounts = tuple(config) if args.account == "both" else (args.account,)
     accounts: dict[str, dict[str, Any]] = {}
     for label in selected_accounts:
@@ -600,6 +615,8 @@ def command_changes(args: argparse.Namespace) -> int:
                 until_s=until_s,
                 cutoff_s=cutoff_s,
             )
+            if check_login:
+                accounts[label]["loginStatus"] = _changes_login_status(config, label)
         finally:
             reader.close()
 
@@ -5637,6 +5654,7 @@ def parser() -> argparse.ArgumentParser:
     )
     _add_config_argument(changes)
     changes.add_argument("--account", choices=(*ACCOUNT_LABELS, "both"), required=True)
+    changes.add_argument("--check-login", action="store_true", help="read the bound account's login state without connecting")
     changes.add_argument("--since", required=True, help="inclusive ISO date/time")
     changes.add_argument(
         "--until", help="inclusive ISO date/time; defaults to this call's fixed cutoff"

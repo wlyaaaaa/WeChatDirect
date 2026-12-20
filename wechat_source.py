@@ -2021,6 +2021,8 @@ class DirectWeChatReader:
                 for source in after_candidates
             }
             if candidates == after_candidates and before == after:
+                if not candidates:
+                    raise DirectSchemaError("message_database_unavailable")
                 result = tuple(selected)
                 self._message_schema_probe_pages.update(probe_pages)
                 self._message_table_sources_cache[table] = result

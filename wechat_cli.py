@@ -5947,7 +5947,7 @@ def _failure_details(exc: Exception) -> dict[str, Any]:
         "export_"
     ):
         action = "verify_existing_export_before_rebuilding"
-    elif reason in {"session_database_unavailable", "contact_database_unavailable"}:
+    elif reason in {"session_database_unavailable", "contact_database_unavailable", "message_database_unavailable"}:
         action = "check_selected_account_local_database"
     elif type(exc).__name__ == "SessionMessageDatabaseMissingError":
         action = "check_selected_chat_local_history"
@@ -5965,6 +5965,7 @@ def _failure_details(exc: Exception) -> dict[str, Any]:
         "image_not_stored_locally",
         "session_database_unavailable",
         "contact_database_unavailable",
+        "message_database_unavailable",
         "message_identity_is_conflicting",
         "incremental_time_index_unavailable",
         "incremental_sort_seq_index_unavailable",

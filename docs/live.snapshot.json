@@ -129,13 +129,13 @@
   "performance_scope": "11-15 小样本真机验收：程序备好材料的用时，不是日常平均速度或 AI 理解用时",
   "scope": "按需更新的规模、依赖检查和历史实测",
   "size": {
-    "at": "2026-12-11T20:36:48.213871+00:00",
+    "at": "2026-12-20T20:15:33.570449+00:00",
     "docs_files": 5,
     "code_files": 51,
-    "docs_units": 26100,
-    "docs_chars": 47130,
-    "code_lines": 27011,
-    "code_chars": 840769
+    "docs_units": 26302,
+    "docs_chars": 47514,
+    "code_lines": 27081,
+    "code_chars": 843357
   },
   "size_scope": "自有代码与文档；不计第三方与生成物，已映射私有配套文档计一次",
   "v": 1,

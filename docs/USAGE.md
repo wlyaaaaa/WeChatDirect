@@ -333,7 +333,7 @@ wechat-direct helper send-paced --account secondary --contact "<称呼>" --since
 
 加 `--wait-after` 时不用先判断有没有等待：这个聊天已有等待在挂，发完 `wait.status=existing_waiter` 并立即退出，由原来的等待接着等，`wait.nextSince` 已排在本组气泡之后；没有就自己接着等。等的是同号另一个聊天时，发完本命令接着占连接，那个等待重连不上，60 秒后报 `connection_lost` 交回 AI。
 
-60 秒内连不上（另一组发送还没结束、`helper session` 占着连接，或等待是这版之前启动的、不会让路）返回 `status=bridge_busy`，什么都没发，全部气泡在 `unsent`。`helper send-text` 等一次性动作同样会请等待让路，连不上时返回 `helper_bridge_busy`。常驻的 `helper session` 不会让路。
+等发送轮次和重试占用中的连接合计最多等 60 秒。到时仍被占用就返回 `status=bridge_busy`，什么都没发，全部气泡在 `unsent`。排队或重试时收到停止文件就返回 `stopped`。`helper send-text` 等一次性动作同样会请等待让路，连不上时返回 `helper_bridge_busy`。`helper session` 不会让路。
 
 账号已退出登录时不发送（微信升级后读不出账号也会这样报，那时重新登录解决不了），返回 `login_required` 和 `requiredAction=owner_relogin`，`sent` 是已发的，`unsent` 是还没发的；发送途中退出的那条若已调用原生接口，仍按 `send_uncertain` 处理，不自动重发。
 
@@ -420,6 +420,8 @@ wechat-direct wait-new --account secondary --target "<原生ID>" --since "2026-0
 `--account` 必须明确选 primary 或 secondary；`--target` 和 `--contact` 二选一，称呼只允许精确联系人或已登记别名，可加 `--chat-type group|private`。`--config` 指定账号配置。`--since` 是上次读到的最后一条消息时间，不带时区按北京时间解释。默认 `--settle-seconds 15`：收到对方消息后等连续15秒没有更新再返回，从首条触发起最多等 `max(60, settle_seconds)` 秒。等静默期间本人自己回了，这一轮不叫醒，继续等对方下一条。本人正在自己聊时用 `--settle-seconds 120`，对方说完两分钟本人没接才叫醒。`--max-minutes` 默认1440，到点结束一次，由人决定是否再挂。`--include-self` 也允许本人事件触发，仅用于从手机发到文件传输助手验收。
 
 命令使用一个经过登录身份核对的原生连接，接收范围仅为指定原生ID，不加载语音识别。连接后先读一次本机记录补齐 `--since` 到连上之间的消息，3秒后再补读一次，防止连上前到达、当时还没写进记录的消息漏掉；之后只接收实时事件，到点准备叫醒前再读一次，记录最后一条是本人发的就不叫醒（私聊里本人的消息没有实时事件）；退出先关闭连接，再读一次记录取得发送时间和全部新增消息（`connection_lost`、`login_required` 也读，读失败记在 `finalReadError`，`stopped` 不读）。没有定时读记录或断线降级。补读失败不中断等待，记在 `recheckError`。`--since` 按秒比较，与它同一秒的新消息不算新；发完马上等回复请用 `helper send-paced --wait-after`。
+
+首次等连接和中途给发送让路都计入 `--max-minutes`，重连不重新计时。到点返回 `timed_out`，看到停止文件返回 `stopped`，两种情况都不再发起连接。已经开始的原生调用和清理会自然收尾。
 
 账号退出登录时返回 `status=login_required`、`requiredAction=owner_relogin`，并带回本机记录里已到的消息，这时只有本人能重新登录。调用方通知本人后，加 `--wait-login` 重挂：账号未登录时只读核对登录状态（每5秒一次，不向微信加载任何东西），本人登录后立刻返回 `login_restored` 和期间的新消息，调用方按 `nextSince` 正常重挂并接着处理没发的内容；账号本来就在线则与普通等待相同。到 `--max-minutes` 仍未登录再返回一次 `login_required`，收到 `--stop-file` 返回 `stopped`。
 

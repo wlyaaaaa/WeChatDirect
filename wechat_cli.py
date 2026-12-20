@@ -5136,9 +5136,10 @@ def command_helper(args: argparse.Namespace) -> int:
             if getattr(args, "member", None):
                 request["members"] = args.member
             with redirect_stdout(sys.stderr):
+                deadline = time.monotonic() + helper.BRIDGE_WAIT_SECONDS
                 turn = helper.take_send_turn(args.account)
                 try:
-                    receipt = helper.run_once(session, request)
+                    receipt = helper.run_once(session, request, seconds=deadline - time.monotonic())
                 finally:
                     turn.close()
         sys.stdout.buffer.write(_canonical_bytes(receipt))
@@ -5303,8 +5304,9 @@ def command_send_paced(args: argparse.Namespace) -> int:
         with redirect_stdout(sys.stderr):
             try:
                 # Any wait on this account sees the turn, disconnects, and reconnects once it is released.
-                turn = helper.take_send_turn(args.account)
-                helper.start_when_free(session, stopped=stop_requested)
+                deadline = time.monotonic() + helper.BRIDGE_WAIT_SECONDS
+                turn = helper.take_send_turn(args.account, stopped=stop_requested if args.stop_file else None)
+                helper.start_when_free(session, seconds=deadline - time.monotonic(), stopped=stop_requested)
                 result = paced.run_plan(
                     plan, started_at=started, newer_messages=newer, sleep=pause, stopped=stop_requested,
                     send=lambda text: session.execute({"action": "send-text", "target": target, "text": text}))
@@ -5319,7 +5321,9 @@ def command_send_paced(args: argparse.Namespace) -> int:
                     except Exception as exc:  # the bubbles are out: keep that in the report
                         waited = {"status": "read_failed", "since": since, "new": [], "error": str(exc)}
             except helper.HelperError as exc:
-                if exc.details.get("diagnosticCode") == helper.BRIDGE_BUSY:
+                if exc.details.get("status") == "stopped":
+                    result = {"status": "stopped", "sent": [], "unsent": args.bubble}
+                elif exc.details.get("diagnosticCode") == helper.BRIDGE_BUSY:
                     result = {"status": "bridge_busy", "error": str(exc), **exc.details, "sent": [], "unsent": args.bubble}
                 elif exc.details.get("requiredAction") == helper.OWNER_RELOGIN:
                     result = {"status": "login_required", "error": str(exc), **exc.details, "sent": [], "unsent": args.bubble}
@@ -5384,19 +5388,28 @@ WAIT_OK_STATUSES = ("new_messages", "stopped", "timed_out", "login_restored", "e
 SEND_TURN_POLL_SECONDS = 0.2
 
 
-def _connect_after_send_turn(helper, session, args):
-    """Connect once no send on this account is running; a stop file ends the hold."""
-    stopped = lambda: bool(args.stop_file and args.stop_file.exists())  # noqa: E731
-    while helper.named_lock_exists(helper.send_turn_name(args.account)):
-        if stopped():
+def _connect_after_send_turn(helper, session, args, deadline):
+    """Keep the original wait deadline while yielding to a sender and retrying a busy bridge."""
+    def check_wait():
+        if args.stop_file and args.stop_file.exists():
             raise ProductError("wait_stopped", status="stopped")
-        time.sleep(SEND_TURN_POLL_SECONDS)
-    helper.start_when_free(session, stopped=stopped)
+        if time.monotonic() >= deadline:
+            raise ProductError("wait_timed_out", status="timed_out")
+
+    while helper.named_lock_exists(helper.send_turn_name(args.account)):
+        check_wait()
+        time.sleep(min(SEND_TURN_POLL_SECONDS, max(0, deadline - time.monotonic())))
+    helper.start_when_free(session, seconds=min(helper.BRIDGE_WAIT_SECONDS, deadline - time.monotonic()),
+                           stopped=check_wait)
+    check_wait()
 
 
-def _wait_on_session(args, session, target, since, read, info, keep_event=lambda _event: True):
+def _wait_on_session(args, session, target, since, read, info, keep_event=lambda _event: True, *, deadline=None):
     import wechat_helper as helper
     import wechat_wait
+
+    if deadline is None:
+        deadline = time.monotonic() + args.max_minutes * 60
 
     def event(seconds):
         if args.stop_file and args.stop_file.exists():
@@ -5405,7 +5418,7 @@ def _wait_on_session(args, session, target, since, read, info, keep_event=lambda
             # One connection per WeChat process: step aside, then let the record cover the gap.
             info["steppedAsideForSend"] = info.get("steppedAsideForSend", 0) + 1
             session.close()
-            _connect_after_send_turn(helper, session, args)
+            _connect_after_send_turn(helper, session, args, deadline)
             return [{"resync": True}]
         receipt = session.execute({"action": "receive", "seconds": seconds, "limit": 100})
         if receipt.get("dropped"):
@@ -5417,8 +5430,11 @@ def _wait_on_session(args, session, target, since, read, info, keep_event=lambda
     # Lets a send on this chat know the wait carries on after it.
     presence = helper.NamedLock(helper.waiter_name(args.account, target))
     try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"status": "timed_out", "since": since, "new": []}
         return wechat_wait.wait_new(since=since, read=read, event=event, settle_seconds=args.settle_seconds,
-                                    max_minutes=args.max_minutes, include_self=args.include_self)
+                                    max_minutes=remaining / 60, include_self=args.include_self)
     finally:
         presence.close()
 
@@ -5459,6 +5475,8 @@ def command_wait_new(args):
     def read():
         return [m for m in _paced_read(args, target, "--since", _paced_moment(since)) if m["createTime"] > since]
     try:
+        if not all(0 < value < float("inf") for value in (args.settle_seconds, args.max_minutes)):
+            raise ProductError("wait_intervals_must_be_positive_and_finite")
         _check_personal_access()
         config_path = _resolve_config_path(args.config)
         config = _read_config(config_path)
@@ -5472,9 +5490,16 @@ def command_wait_new(args):
                         ready=session.login_ready, max_minutes=args.max_minutes,
                         stopped=lambda: bool(args.stop_file and args.stop_file.exists()))
                 if login == "logged_in":
-                    _connect_after_send_turn(helper, session, args)
-                    info.update(pushAvailable=True, connectedSeconds=round(time.time() - started, 3))
-                    result = _wait_on_session(args, session, target, since, read, info)
+                    deadline = time.monotonic() + args.max_minutes * 60
+                    try:
+                        _connect_after_send_turn(helper, session, args, deadline)
+                    except ProductError as exc:
+                        if exc.details.get("status") not in ("timed_out", "stopped"):
+                            raise
+                        result = {"status": exc.details["status"], "since": since, "new": []}
+                    else:
+                        info.update(pushAvailable=True, connectedSeconds=round(time.time() - started, 3))
+                        result = _wait_on_session(args, session, target, since, read, info, deadline=deadline)
                 elif login == "timed_out":
                     result = {"status": "login_required", "since": since, "new": [],
                               "error": "helper_account_logged_out", "requiredAction": helper.OWNER_RELOGIN}

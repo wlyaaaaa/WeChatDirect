@@ -36,6 +36,19 @@ def wait_new(*, since, read, event=None, settle_seconds=15, max_minutes=1440,
     status = "read_failed"
     def wakes(messages):
         return bool(messages) and (include_self or messages[-1].get("senderRole") != "self")
+
+    def recheck():
+        nonlocal new, first, last
+        try:
+            new = sorted(read_new(read, since), key=lambda m: m["createTime"])
+        except Exception as exc:
+            if getattr(exc, "details", {}).get("status") == "locked":
+                raise
+            extra["recheckError"] = str(exc)
+            return
+        if wakes(new):
+            first = last = now()
+
     try:
         new = read_new(read, since)
         new.sort(key=lambda m: m["createTime"])
@@ -61,14 +74,7 @@ def wait_new(*, since, read, event=None, settle_seconds=15, max_minutes=1440,
             if recheck_at is not None and current >= recheck_at:
                 recheck_at = None
                 if first is None:
-                    try:
-                        new = sorted(read_new(read, since), key=lambda m: m["createTime"])
-                    except Exception as exc:
-                        if getattr(exc, "details", {}).get("status") == "locked":
-                            raise
-                        extra["recheckError"] = str(exc)
-                    if wakes(new):
-                        first = last = now()
+                    recheck()
                     continue
             due = min(deadline, current + 1, min(last + settle_seconds, first + cap) if first is not None else deadline)
             events = event(max(0, due - current)) if event else sleep(max(0, due - current)) or []
@@ -77,6 +83,7 @@ def wait_new(*, since, read, event=None, settle_seconds=15, max_minutes=1440,
                     # Reconnected after stepping aside for a send: the record decides what happened meanwhile.
                     # A wake already pending stays pending; its own check reads the record when due.
                     if first is None:
+                        recheck()
                         recheck_at = now() + RECHECK_SECONDS
                 elif not include_self and e.get("is_self"):
                     # The event only hints: recheck so an unmatched self echo cannot swallow the other side's message.

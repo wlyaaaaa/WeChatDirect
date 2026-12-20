@@ -122,26 +122,40 @@ def waiter_name(account, target):
     return f"Local\\WeChatDirect.Wait.{account}.{hashlib.sha256(target.encode('utf-8')).hexdigest()[:32]}"
 
 
-def take_send_turn(account, seconds=BRIDGE_WAIT_SECONDS):
+def take_send_turn(account, seconds=BRIDGE_WAIT_SECONDS, *, stopped=None):
     """Ask any wait on this account to step aside; held until the sender has disconnected."""
     lock = NamedLock(send_turn_name(account))
-    if not lock.acquire(seconds):
+    try:
+        deadline = time.monotonic() + seconds
+        remaining = seconds
+        while True:
+            if stopped and stopped():
+                raise HelperError("helper_stopped", status="stopped")
+            if lock.acquire(min(BRIDGE_RETRY_SECONDS, remaining) if stopped else remaining):
+                return lock
+            remaining = deadline - time.monotonic()
+            if not stopped or remaining <= 0:
+                raise HelperError("helper_bridge_busy", diagnosticCode=BRIDGE_BUSY, retryable=False,
+                                  nextAction="another_send_is_running_nothing_was_sent")
+    except BaseException:
         lock.close()
-        raise HelperError("helper_bridge_busy", diagnosticCode=BRIDGE_BUSY, retryable=False,
-                          nextAction="another_send_is_running_nothing_was_sent")
-    return lock
+        raise
 
 
 def start_when_free(session, *, seconds=BRIDGE_WAIT_SECONDS, stopped=lambda: False):
     """Connect, giving the current connection time to finish unloading."""
     deadline = time.monotonic() + seconds
     while True:
+        if stopped():
+            raise HelperError("helper_stopped", status="stopped")
+        if time.monotonic() >= deadline:
+            raise HelperError("helper_bridge_busy", diagnosticCode=BRIDGE_BUSY, retryable=False)
         try:
             return session.start()
         except HelperError as exc:
-            if exc.details.get("diagnosticCode") != BRIDGE_BUSY or time.monotonic() >= deadline or stopped():
+            if exc.details.get("diagnosticCode") != BRIDGE_BUSY:
                 raise
-        time.sleep(BRIDGE_RETRY_SECONDS)
+        time.sleep(min(BRIDGE_RETRY_SECONDS, max(0, deadline - time.monotonic())))
 
 
 def load_settings(path: Path) -> dict:
@@ -687,6 +701,8 @@ class HelperSession:
         try:
             result = self.service.stop()
             clean = isinstance(result, dict) and result.get("code") == 0 and result.get("dll_unloaded") is True
+            if clean:
+                self.service = None  # A stopped or timed-out waiter may exit before it reconnects.
             return {"status": "success" if clean else "incomplete", "dllUnloaded": clean,
                     "native": _safe_native(result)}
         except Exception as exc:
@@ -929,12 +945,12 @@ def run_session(session, input_stream, output_stream):
     return 0 if cleanup["status"] in {"success", "not_needed"} and not fatal_failed else 2
 
 
-def run_once(session, request):
+def run_once(session, request, *, seconds=BRIDGE_WAIT_SECONDS):
     receipt = None
     try:
         if isinstance(request, dict) and request.get("action") in LIVE_SESSION_ACTIONS:
             raise HelperError("helper_live_session_required", nextAction="use_friend_requests_and_accept_friend_in_the_same_live_helper_session")
-        start_when_free(session)
+        start_when_free(session, seconds=seconds)
         receipt = session.execute(request)
     except (Exception, KeyboardInterrupt) as exc:
         receipt = _error_receipt(exc)

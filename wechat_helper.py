@@ -387,7 +387,7 @@ def _image_download_worker():
 
 
 def download_image_for_open(settings, *, deadline, **request):
-    """Wait within the command budget; the detached child alone owns native cleanup."""
+    """Wait within the command budget; the background child alone owns native cleanup."""
     from wechat_media import LocalMedia
 
     if not settings["state_root"].is_dir():
@@ -420,9 +420,10 @@ def download_image_for_open(settings, *, deadline, **request):
                 if time.monotonic() >= deadline:
                     return None, {"attempted": False, "reason": "native_image_download_timeout", "backgroundPending": False}
                 index.parent.mkdir(parents=True, exist_ok=True)
+                # DETACHED_PROCESS cancels CREATE_NO_WINDOW and lets the venv launcher's child open a console.
                 child = subprocess.Popen([sys.executable, "-c", "import wechat_helper; wechat_helper._image_download_worker()"],
                     cwd=Path(__file__).resolve().parent, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0))
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 result.write_text(json.dumps({"pending": True, "pid": child.pid}), encoding="utf-8")
                 child.stdin.write(json.dumps(request | {"settings": {key: str(value) for key, value in settings.items()},
                     "result": str(result), "deadline": deadline}).encode("utf-8"))

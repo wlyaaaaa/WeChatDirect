@@ -4905,7 +4905,8 @@ def command_repair_media(args: argparse.Namespace) -> int:
                 wav_valid = wav_path is not None and _file_sha256_and_size(
                     wav_path
                 ) == (wav.get("sha256"), wav.get("bytes"))
-                needs_retry = not original_valid or (
+                thumbnail = media.get("kind") in {"image", "video"} and media.get("quality") == "thumbnail"
+                needs_retry = thumbnail or not original_valid or (
                     media.get("kind") == "voice" and not wav_valid
                 )
                 if not needs_retry or (args.kind and media.get("kind") != args.kind):
@@ -4913,7 +4914,7 @@ def command_repair_media(args: argparse.Namespace) -> int:
                     continue
                 attempted += 1
                 pending = dict(media)
-                if original_valid:
+                if original_valid and not thumbnail:
                     payload = original.read_bytes()
                     local_reader = SimpleNamespace(
                         open_locator=lambda *_args, _payload=payload, **_kwargs: (
@@ -4926,6 +4927,9 @@ def command_repair_media(args: argparse.Namespace) -> int:
                     )
                 else:
                     local_reader = reader
+                    if thumbnail:
+                        pending.pop("standardDownload", None)
+                        pending.pop("cachedBytes", None)
                     if pending.get("locator"):
                         try:
                             current = reader.refresh_media_locator(pending["locator"])
@@ -4943,7 +4947,13 @@ def command_repair_media(args: argparse.Namespace) -> int:
                 projected, counts = _sync_message_media(
                     local_reader, {"media_manifest": [pending]}, output
                 )
-                updated.extend(projected["media_manifest"])
+                candidate = projected["media_manifest"][0]
+                # The local lookup can still fail or fall back to a thumbnail on open.
+                if original_valid and thumbnail and (
+                    _media_gap_reason(candidate) or candidate.get("quality") not in {"standard", "original"}
+                ):
+                    candidate = media
+                updated.append(candidate)
                 for key, value in counts.items():
                     totals[key] = totals.get(key, 0) + value
             if updated:

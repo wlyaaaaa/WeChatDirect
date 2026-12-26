@@ -3149,7 +3149,10 @@ def _quote_target_map(
 def _quote_context_line(
     message: Mapping[str, Any],
     targets: Mapping[str, Mapping[str, Any]],
+    *, limit: int | None = None,
 ) -> str | None:
+    if message.get("quoteGap"):
+        return "  ↳ 回复：[未能确定被引用消息]"
     quote = message.get("quote")
     if not isinstance(quote, Mapping) or not quote.get("platformMessageId"):
         return None
@@ -3165,7 +3168,25 @@ def _quote_context_line(
     content = " ".join(_compact_message_text(target).split())
     if len(content) > 240:
         content = content[:239] + "…"
-    return f"  ↳ 回复 {speaker}：{content}"
+    line = f"  ↳ 回复 {speaker}：{content}"
+    media = target.get("media_manifest") or []
+    if not media:
+        return line
+    day, clock = _local_time_label(target.get("createTime"))
+    line += f"（{day} {clock}，消息 {quote['platformMessageId']}）"
+    for item in media[:limit]:
+        path = item.get("exportedPath")
+        if (item.get("exportStatus") != "available_local" or not isinstance(path, str)
+                or not re.fullmatch(r"media/[a-f0-9]{2}/[a-f0-9]{64}\.\w+", path)):
+            line += "\n    引用附件未保存或位置不明"
+            continue
+        quality = {"thumbnail": "仅缩略图", "standard": "正常图", "original": "原件"}.get(item.get("quality"))
+        if not quality:
+            quality = "画质未标明" if item.get("kind") in {"image", "video"} else "已导出"
+        line += f"\n    引用附件（{quality}） `{path}`"
+    if limit is not None and len(media) > limit:
+        line += f"\n    另有 {len(media) - limit} 个引用附件，见完整清单"
+    return line
 
 
 def _media_gap_reason(media: Mapping[str, Any]) -> str | None:
@@ -3300,15 +3321,11 @@ def _contact_ai_context(
             lines.extend(content.splitlines())
         else:
             lines.append(f"[{clock}] {speaker}：{content}")
-        quote_line = _quote_context_line(message, targets)
+        media_limit = None if full_archive else MAX_AI_MEDIA_OCCURRENCES_PER_MESSAGE
+        quote_line = _quote_context_line(message, targets, limit=media_limit)
         if quote_line:
             lines.append(quote_line)
-        lines.extend(
-            _media_context_lines(
-                message,
-                limit=(None if full_archive else MAX_AI_MEDIA_OCCURRENCES_PER_MESSAGE),
-            )
-        )
+        lines.extend(_media_context_lines(message, limit=media_limit))
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 

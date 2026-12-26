@@ -1544,22 +1544,30 @@ def _message_content_projection(
     return content, payload_texts, compressed_gap
 
 
-def _quote_identities(value: object) -> set[str]:
-    """Return every readable native quote id without choosing a winner."""
+def _quote_identities(value: object, message_type: int | None = 49) -> set[str] | None:
+    """None means a reply with no usable target. Nested forwards are not replies."""
 
     if isinstance(value, (bytes, bytearray, memoryview)):
-        value = bytes(value).decode("utf-8", errors="ignore")
-    if not isinstance(value, str) or "refermsg" not in value:
+        value = bytes(value).decode("utf-8", errors="replace")
+    if message_type != 49 or not isinstance(value, str) or not ("refermsg" in value or "<appmsg" in value):
         return set()
+    text = re.sub(r"^\s*[^\s<>:]+:\s*\n(?=<)", "", value.replace("\x00", ""), count=1)
+    try:
+        root = ET.fromstring(text.strip())
+    except ET.ParseError, ValueError:
+        return set()
+    if root.tag == "refermsg":
+        references = [root]
+    else:
+        app = root.find("./appmsg") if root.tag == "msg" else root
+        if app is None or app.tag != "appmsg" or app.findtext("type", "").strip() != "57":
+            return set()
+        references = app.findall("refermsg")
     return {
-        match.group(1).strip()
-        for match in re.finditer(
-            r"<refermsg>.*?<(?:svrid|msgid|newmsgid)>(?:<!\[CDATA\[)?([^<\]]+)",
-            value,
-            re.S,
-        )
-        if match.group(1).strip()
-    }
+        identity for ref in references for node in ref
+        if node.tag in {"svrid", "msgid", "newmsgid"} and not len(node)
+        and re.fullmatch(r"-?[1-9][0-9]*", identity := (node.text or "").strip())
+    } or None
 
 
 def _iter_cursor_pages(
@@ -4247,11 +4255,18 @@ class DirectWeChatReader:
                 else "message_content_unparsed"
             )
         quote_identities: set[str] = set()
+        missing_target = False
         for text in payload_texts:
-            quote_identities.update(_quote_identities(text))
+            identities = _quote_identities(text, base_type)
+            if identities is None:
+                missing_target = True
+            else:
+                quote_identities.update(identities)
         quote_id = next(iter(quote_identities)) if len(quote_identities) == 1 else None
         if len(quote_identities) > 1:
             message["quoteGap"] = "quote_identity_conflict"
+        elif missing_target and not quote_id:
+            message["quoteGap"] = "quote_identity_unresolved"
         if quote_id:
             message["quote"] = {"platformMessageId": quote_id}
         media = self._media_entries(

@@ -3728,6 +3728,7 @@ class DirectWeChatReader:
         }:
             payload["record"] = "native_media"
             locator = self._make_locator(payload)
+        getattr(self, "_opened_native_media", {}).pop(locator, None)
         return {"locator": locator, **self.resolve_locator(locator)}
 
     def resolve_locator(self, locator: str) -> dict[str, Any]:
@@ -3891,16 +3892,26 @@ class DirectWeChatReader:
 
         payload = self._decode_locator(locator)
         if payload.get("record") == "native_media":
+            if not hasattr(self, "_opened_native_media"):
+                self._opened_native_media = {}
+            self._opened_native_media.pop(locator, None)
             media = self._open_native_media(payload, allow_remote=allow_remote, materialize=True)
             if media is None:
                 attributes = self._native_media_attributes(payload) if payload.get("kind") == "image" else None
-                if attributes is not None and not self._native_media_paths(payload, attributes):
+                image_missing = attributes is not None and not self._native_media_paths(payload, attributes)
+                if payload.get("kind") in {"file", "image", "video"}:
+                    self._opened_native_media[locator] = {
+                        "openable": False,
+                        "open_status": "not_openable",
+                        "processing_state": "unprocessed",
+                        "resolution_gap": "image_not_stored_locally" if image_missing
+                        else "native_media_missing_or_unreadable",
+                    }
+                if image_missing:
                     raise MediaNotOpenableError("image_not_stored_locally")
                 raise MediaNotOpenableError(
                     "bound native media is currently unavailable"
                 )
-            if not hasattr(self, "_opened_native_media"):
-                self._opened_native_media = {}
             self._opened_native_media[locator] = {
                 "openable": True,
                 "open_status": "openable",

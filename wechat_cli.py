@@ -3149,7 +3149,10 @@ def _quote_target_map(
 def _quote_context_line(
     message: Mapping[str, Any],
     targets: Mapping[str, Mapping[str, Any]],
+    *, limit: int | None = None,
 ) -> str | None:
+    if message.get("quoteGap"):
+        return "  ↳ 回复：[未能确定被引用消息]"
     quote = message.get("quote")
     if not isinstance(quote, Mapping) or not quote.get("platformMessageId"):
         return None
@@ -3165,7 +3168,25 @@ def _quote_context_line(
     content = " ".join(_compact_message_text(target).split())
     if len(content) > 240:
         content = content[:239] + "…"
-    return f"  ↳ 回复 {speaker}：{content}"
+    line = f"  ↳ 回复 {speaker}：{content}"
+    media = target.get("media_manifest") or []
+    if not media:
+        return line
+    day, clock = _local_time_label(target.get("createTime"))
+    line += f"（{day} {clock}，消息 {quote['platformMessageId']}）"
+    for item in media[:limit]:
+        path = item.get("exportedPath")
+        if (item.get("exportStatus") != "available_local" or not isinstance(path, str)
+                or not re.fullmatch(r"media/[a-f0-9]{2}/[a-f0-9]{64}\.\w+", path)):
+            line += "\n    引用附件未保存或位置不明"
+            continue
+        quality = {"thumbnail": "仅缩略图", "standard": "正常图", "original": "原件"}.get(item.get("quality"))
+        if not quality:
+            quality = "画质未标明" if item.get("kind") in {"image", "video"} else "已导出"
+        line += f"\n    引用附件（{quality}） `{path}`"
+    if limit is not None and len(media) > limit:
+        line += f"\n    另有 {len(media) - limit} 个引用附件，见完整清单"
+    return line
 
 
 def _media_gap_reason(media: Mapping[str, Any]) -> str | None:
@@ -3300,15 +3321,11 @@ def _contact_ai_context(
             lines.extend(content.splitlines())
         else:
             lines.append(f"[{clock}] {speaker}：{content}")
-        quote_line = _quote_context_line(message, targets)
+        media_limit = None if full_archive else MAX_AI_MEDIA_OCCURRENCES_PER_MESSAGE
+        quote_line = _quote_context_line(message, targets, limit=media_limit)
         if quote_line:
             lines.append(quote_line)
-        lines.extend(
-            _media_context_lines(
-                message,
-                limit=(None if full_archive else MAX_AI_MEDIA_OCCURRENCES_PER_MESSAGE),
-            )
-        )
+        lines.extend(_media_context_lines(message, limit=media_limit))
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -3392,6 +3409,38 @@ def _remap_legacy_local_sender_keys(
             if current_key in merged:
                 raise ProductError("sync_local_message_identity_ambiguous")
             merged[current_key] = merged.pop(previous_key)
+
+
+def _promote_local_text_keys(
+    merged: dict[str, dict[str, Any]], candidates: list[dict[str, Any]], catalog: str
+) -> None:
+    # A retained row may predate the latest source catalog in state.json.
+    pending = {
+        row["localId"]: key for key, row in merged.items()
+        if key.startswith("local:") and row.get("localId") and row.get("messageSourceCatalogSha256") == catalog
+    }
+    if not pending:
+        return
+    counts = Counter(row.get("localId") for rows in (merged.values(), candidates) for row in rows)
+    for row in candidates:
+        local_id = row.get("localId")
+        if local_id not in pending or counts[local_id] != 2:
+            continue
+        key = _message_export_key(row)
+        if not key.startswith("server:") or key in merged:
+            continue
+        old = merged[pending[local_id]]
+        if "shardLocalIdentity" in row and row["shardLocalIdentity"] != old.get("shardLocalIdentity"):
+            continue
+        if old.get("media_manifest") or row.get("media_manifest") or row.get("type") != "text":
+            continue
+        if not (row.get("content") and row.get("createTime") and row.get("sortSeq") is not None
+                and row.get("senderUsername") and row.get("senderRole") in {"self", "other"}):
+            continue
+        if all(row.get(k) == old.get(k) for k in (
+                "senderIdentityVersion", "senderUsername", "senderRole", "direction", "createTime",
+                "sortSeq", "type", "localType", "content", "quote", "quoteGap")):
+            merged[key] = merged.pop(pending[local_id])
 
 
 def _ordered_messages(values: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -3937,9 +3986,13 @@ def command_sync_contact(args: argparse.Namespace) -> int:
         ) != source_fingerprint.get("sha256"):
             raise ProductError("source_changed_during_sync_retry")
         contacts = {str(item["nativeId"]): item for item in contact_directory}
+        catalog = source_fingerprint.get("messageSourceCatalogSha256")
+        single_source = source_fingerprint.get("messageSourceCount") == 1 and _is_sha256(catalog)
         candidates = [
             _message_receipt(
-                item,
+                dict(item, messageSourceCatalogSha256=catalog)
+                if single_source and item.get("shardLocalIdentity") and item.get("type") == "text"
+                and item.get("serverId") in (None, 0, "0") else item,
                 contacts=contacts,
                 selected_contact=contact,
                 account=label,
@@ -3949,6 +4002,8 @@ def command_sync_contact(args: argparse.Namespace) -> int:
         existing_rows = _read_jsonl(records_path)
         merged = {_message_export_key(item): item for item in existing_rows}
         _remap_legacy_local_sender_keys(merged, candidates)
+        if single_source:
+            _promote_local_text_keys(merged, candidates, catalog)
         new_count = 0
         updated_count = 0
         media_totals = {
@@ -4938,7 +4993,8 @@ def command_repair_media(args: argparse.Namespace) -> int:
                 wav_valid = wav_path is not None and _file_sha256_and_size(
                     wav_path
                 ) == (wav.get("sha256"), wav.get("bytes"))
-                needs_retry = not original_valid or (
+                thumbnail = media.get("kind") in {"image", "video"} and media.get("quality") == "thumbnail"
+                needs_retry = thumbnail or not original_valid or (
                     media.get("kind") == "voice" and not wav_valid
                 )
                 if not needs_retry or (args.kind and media.get("kind") != args.kind):
@@ -4946,7 +5002,7 @@ def command_repair_media(args: argparse.Namespace) -> int:
                     continue
                 attempted += 1
                 pending = dict(media)
-                if original_valid:
+                if original_valid and not thumbnail:
                     payload = original.read_bytes()
                     local_reader = SimpleNamespace(
                         open_locator=lambda *_args, _payload=payload, **_kwargs: (
@@ -4959,6 +5015,9 @@ def command_repair_media(args: argparse.Namespace) -> int:
                     )
                 else:
                     local_reader = reader
+                    if thumbnail:
+                        pending.pop("standardDownload", None)
+                        pending.pop("cachedBytes", None)
                     if pending.get("locator"):
                         try:
                             current = reader.refresh_media_locator(pending["locator"])
@@ -4976,7 +5035,13 @@ def command_repair_media(args: argparse.Namespace) -> int:
                 projected, counts = _sync_message_media(
                     local_reader, {"media_manifest": [pending]}, output
                 )
-                updated.extend(projected["media_manifest"])
+                candidate = projected["media_manifest"][0]
+                # The local lookup can still fail or fall back to a thumbnail on open.
+                if original_valid and thumbnail and (
+                    _media_gap_reason(candidate) or candidate.get("quality") not in {"standard", "original"}
+                ):
+                    candidate = media
+                updated.append(candidate)
                 for key, value in counts.items():
                     totals[key] = totals.get(key, 0) + value
             if updated:

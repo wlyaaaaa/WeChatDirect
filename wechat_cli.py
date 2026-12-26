@@ -3394,6 +3394,38 @@ def _remap_legacy_local_sender_keys(
             merged[current_key] = merged.pop(previous_key)
 
 
+def _promote_local_text_keys(
+    merged: dict[str, dict[str, Any]], candidates: list[dict[str, Any]], catalog: str
+) -> None:
+    # A retained row may predate the latest source catalog in state.json.
+    pending = {
+        row["localId"]: key for key, row in merged.items()
+        if key.startswith("local:") and row.get("localId") and row.get("messageSourceCatalogSha256") == catalog
+    }
+    if not pending:
+        return
+    counts = Counter(row.get("localId") for rows in (merged.values(), candidates) for row in rows)
+    for row in candidates:
+        local_id = row.get("localId")
+        if local_id not in pending or counts[local_id] != 2:
+            continue
+        key = _message_export_key(row)
+        if not key.startswith("server:") or key in merged:
+            continue
+        old = merged[pending[local_id]]
+        if "shardLocalIdentity" in row and row["shardLocalIdentity"] != old.get("shardLocalIdentity"):
+            continue
+        if old.get("media_manifest") or row.get("media_manifest") or row.get("type") != "text":
+            continue
+        if not (row.get("content") and row.get("createTime") and row.get("sortSeq") is not None
+                and row.get("senderUsername") and row.get("senderRole") in {"self", "other"}):
+            continue
+        if all(row.get(k) == old.get(k) for k in (
+                "senderIdentityVersion", "senderUsername", "senderRole", "direction", "createTime",
+                "sortSeq", "type", "localType", "content", "quote", "quoteGap")):
+            merged[key] = merged.pop(pending[local_id])
+
+
 def _ordered_messages(values: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
     return [
         dict(item)
@@ -3904,9 +3936,13 @@ def command_sync_contact(args: argparse.Namespace) -> int:
         ) != source_fingerprint.get("sha256"):
             raise ProductError("source_changed_during_sync_retry")
         contacts = {str(item["nativeId"]): item for item in contact_directory}
+        catalog = source_fingerprint.get("messageSourceCatalogSha256")
+        single_source = source_fingerprint.get("messageSourceCount") == 1 and _is_sha256(catalog)
         candidates = [
             _message_receipt(
-                item,
+                dict(item, messageSourceCatalogSha256=catalog)
+                if single_source and item.get("shardLocalIdentity") and item.get("type") == "text"
+                and item.get("serverId") in (None, 0, "0") else item,
                 contacts=contacts,
                 selected_contact=contact,
                 account=label,
@@ -3916,6 +3952,8 @@ def command_sync_contact(args: argparse.Namespace) -> int:
         existing_rows = _read_jsonl(records_path)
         merged = {_message_export_key(item): item for item in existing_rows}
         _remap_legacy_local_sender_keys(merged, candidates)
+        if single_source:
+            _promote_local_text_keys(merged, candidates, catalog)
         new_count = 0
         updated_count = 0
         media_totals = {

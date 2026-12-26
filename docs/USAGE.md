@@ -130,6 +130,10 @@ wechat-direct context --account primary --contact "<contact-or-group>" --around 
 
 `--around` 在允许的时间窗中优先读取离目标时间最近的消息，再按时间顺序返回。未指定起止时间时，窗口默认围绕目标时间前后各 `--lookback-days` 天，截止时间不晚于本次读取时间。显式时间窗不包含目标时间时返回参数错误。`--since`、`--until` 和 `--around` 接受 ISO 日期/时间；未写时区时按 `Asia/Shanghai` 解释。
 
+`context` 包含起止两端。`--since 2026-10-14 --until 2026-10-14` 覆盖北京时间当天 00:00:00 至 23:59:59。明确写到时间就按该时刻截止，`--around` 只写日期仍以当天零点为中心。导出或保全时请写明截止时刻。
+
+`context` 同时传 `--around` 和 `--contains` 时，按离目标时刻由近到远扫描，最多查 `--scan-limit` 条。每次返回第一处命中所在的一页，最多 `--return-limit` 条，按时间顺序显示。若有后续页，沿用返回的游标继续读。
+
 ### 称呼表
 
 微信备注、昵称或群名里找不到本人常用的称呼时，AI 先跟本人确认对应的私聊或群，再用 `alias add` 记下来；以后直接用这个称呼。登记时的 `--contact` 可以填完整名称或原生 ID，仍有歧义时会返回 `needs_choice`，找不到时返回 `contact_not_found`，由 AI 用确认后的原生 ID 重试。登记目标时不会用旧称呼去解析新称呼。

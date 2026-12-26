@@ -25,6 +25,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
 import sys
@@ -1207,6 +1208,10 @@ def _context_result_raw(
         raise ProductError("lookback_days_invalid")
     cutoff_s = int(time.time())
     cursor = _read_context_cursor(getattr(args, "cursor", None))
+    reading = not getattr(args, "_materializing", False)
+    until = args.until
+    if reading and until and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", until.strip()):
+        until = until.strip() + "T23:59:59"
     around_s = _parse_time(args.around, default=cutoff_s) if args.around else None
     contains = args.contains
     self_only = bool(getattr(args, "self_only", None))
@@ -1233,7 +1238,7 @@ def _context_result_raw(
         since_s, end_s = cursor["since"], cursor["until"]
         if (
             (args.since and _parse_time(args.since, default=since_s) != since_s)
-            or (args.until and _parse_time(args.until, default=end_s) != end_s)
+            or (until and _parse_time(until, default=end_s) != end_s)
             or args.account not in ("auto", cursor["account"])
         ):
             raise ProductError("context_cursor_query_mismatch")
@@ -1242,7 +1247,7 @@ def _context_result_raw(
         end_default = (
             min(cutoff_s, around_s + span) if around_s is not None else cutoff_s
         )
-        end_s = _parse_time(args.until, default=end_default)
+        end_s = _parse_time(until, default=end_default)
         since_default = (around_s if around_s is not None else end_s) - span
         since_s = _parse_time(args.since, default=since_default)
     if since_s > end_s:
@@ -1278,11 +1283,10 @@ def _context_result_raw(
             fetch_options["around_s"] = around_s
         if self_only:
             fetch_options["self_only"] = True
-        fetch_limit = (
-            min(int(args.scan_limit), int(args.return_limit))
-            if around_s is not None
-            else int(args.scan_limit)
-        )
+        return_limit = int(args.return_limit)
+        fetch_limit = int(args.scan_limit)
+        if around_s is not None and not (reading and contains):
+            fetch_limit = min(fetch_limit, return_limit)
         fetched = reader.fetch_messages(
             str(contact["nativeId"]),
             since_s=since_s,
@@ -1295,23 +1299,29 @@ def _context_result_raw(
         scanned = list(fetched.get("messages") or [])
         sync = fetched.get("sync") or {}
         scan_has_more = bool(sync.get("hasMore"))
-        match_count = (
-            sum(
-                contains.casefold() in str(item.get("content") or "").casefold()
-                for item in scanned
-            )
-            if contains
-            else None
-        )
+        matches = [
+            item for item in scanned
+            if contains.casefold() in str(item.get("content") or "").casefold()
+        ] if contains else []
+        match_count = len(matches) if contains else None
         content_gaps = sum(bool(item.get("contentGap")) for item in scanned)
         if contains and not match_count:
             selected, anchor_index = [], None
         else:
+            window = scanned
+            if matches and around_s is not None and len(scanned) > return_limit:
+                # A chronological slice can jump over hits on the other side of
+                # the anchor. Keep a complete distance-ordered page, then display it in time order.
+                nearest = max(item["_pageKey"] for item in matches)
+                rank = sum(item["_pageKey"] > nearest for item in scanned)
+                start = rank - rank % return_limit
+                ranked = sorted(scanned, key=lambda item: item["_pageKey"], reverse=True)
+                window = sorted(ranked[start:start + return_limit], key=lambda item: item["_pageKey"][1:])
             selected, anchor_index = _select_window(
-                scanned,
+                window,
                 contains=contains,
                 around_s=around_s,
-                return_limit=int(args.return_limit),
+                return_limit=return_limit,
             )
         scanned_keys = [
             tuple(item["_pageKey"]) for item in scanned if item.get("_pageKey")
@@ -1323,6 +1333,10 @@ def _context_result_raw(
         omitted_older = bool(
             selected_keys and scanned_keys and min(selected_keys) > min(scanned_keys)
         )
+        if reading and around_s is not None and matches and selected_keys:
+            omitted_older = any(tuple(item["_pageKey"]) < next_key for item in matches)
+            if not omitted_older:
+                next_key = sync.get("nextBeforeKey")
         has_more = scan_has_more or omitted_older
         next_cursor = None
         if has_more and next_key is not None:
@@ -5595,7 +5609,7 @@ def _add_helper_commands(commands):
             command.add_argument("--limit", type=int, default=40)
 
 
-def _add_context_arguments(command: argparse.ArgumentParser) -> None:
+def _add_context_arguments(command: argparse.ArgumentParser, *, reading: bool = False) -> None:
     _add_config_argument(command)
     command.add_argument("--account", choices=("auto", *ACCOUNT_LABELS), default="auto")
     command.add_argument("--contact", required=True)
@@ -5605,6 +5619,7 @@ def _add_context_arguments(command: argparse.ArgumentParser) -> None:
     )
     command.add_argument(
         "--until", help="inclusive ISO date/time; fixed across continuation pages"
+        + ("; YYYY-MM-DD includes the entire Beijing date" if reading else "")
     )
     command.add_argument(
         "--around",
@@ -5690,7 +5705,7 @@ def parser() -> argparse.ArgumentParser:
         command.set_defaults(handler=command_alias)
 
     context = commands.add_parser("context", help="read one bounded chat context")
-    _add_context_arguments(context)
+    _add_context_arguments(context, reading=True)
     context.set_defaults(handler=command_context)
 
     changes = commands.add_parser(

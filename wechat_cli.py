@@ -3454,6 +3454,7 @@ def _sync_message_media(
     output: Path,
     *,
     allow_remote: bool = False,
+    previous: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     result = dict(message)
     projected_media: list[dict[str, Any]] = []
@@ -3465,14 +3466,38 @@ def _sync_message_media(
         "mediaUnavailable": 0,
         "voiceWavCreated": 0,
     }
+    # Only sync-contact passes a record from the already verified archive.
+    # A correction or withdrawal must not inherit the previous attachment.
+    archived = {}
+    if previous and all(
+        previous.get(field) == message.get(field)
+        for field in ("nativeId", "createTime", "type", "localType", "content", "quote")
+    ):
+        archived = {
+            (item.get("kind"), item.get("mediaId"), item["locator"]): item
+            for item in previous.get("media_manifest") or []
+            if item.get("locator") and item.get("exportedPath")
+            and item.get("exportStatus") == "available_local"
+        }
+
+    def reuse_saved(saved):
+        if not saved:
+            return False
+        projected_media.append(saved)
+        counters["mediaReused"] += 1
+        return True
+
     for source_media in message.get("media_manifest") or []:
         media = dict(source_media)
         counters["mediaOccurrences"] += 1
         locator = media.get("locator")
+        saved = archived.get((media.get("kind"), media.get("mediaId"), locator)) if archived else None
         can_materialize = media.get("materializable") and (
             allow_remote or not media.get("requiresNetwork")
         )
         if not locator or not (media.get("openable") or can_materialize):
+            if reuse_saved(saved):
+                continue
             counters["mediaUnavailable"] += 1
             projected_media.append(media)
             continue
@@ -3502,10 +3527,18 @@ def _sync_message_media(
                         frameCount=getattr(visual, "n_frames", 1),
                     )
         except Exception as exc:
+            if reuse_saved(saved):
+                continue
             counters["mediaUnavailable"] += 1
             media["exportStatus"] = "open_failed"
             media["exportGap"] = _media_failure_reason(exc)
             projected_media.append(media)
+            continue
+        if saved and (
+            (media.get("quality") == "thumbnail" and saved.get("quality") != "thumbnail")
+            or (media.get("quality") == "standard" and saved.get("quality") == "original")
+        ):
+            reuse_saved(saved)
             continue
         digest = hashlib.sha256(payload).hexdigest()
         extension = _media_extension(payload, media.get("kind"))
@@ -3947,7 +3980,7 @@ def command_sync_contact(args: argparse.Namespace) -> int:
                 and not needs_media_retry
             ):
                 continue
-            projected, media_counts = _sync_message_media(reader, candidate, output)
+            projected, media_counts = _sync_message_media(reader, candidate, output, previous=previous)
             for name, value in media_counts.items():
                 media_totals[name] += value
             if previous is None:

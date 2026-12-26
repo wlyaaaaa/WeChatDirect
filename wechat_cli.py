@@ -1172,6 +1172,8 @@ def _read_context_cursor(value: str | None) -> dict[str, Any] | None:
         }
         if isinstance(decoded, dict) and decoded.get("v") == 2:
             expected_fields.add("selfOnly")
+        if isinstance(decoded, dict) and decoded.get("chatType") in ("group", "private"):
+            expected_fields.add("chatType")
         if (
             not isinstance(decoded, dict)
             or set(decoded) != expected_fields
@@ -1194,7 +1196,9 @@ def _read_context_cursor(value: str | None) -> dict[str, Any] | None:
         raise ProductError("context_cursor_invalid") from exc
 
 
-def _context_result_raw(args: argparse.Namespace) -> dict[str, Any]:
+def _context_result_raw(
+    args: argparse.Namespace, *, part_cursor: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
     if not 1 <= int(args.scan_limit) <= MAX_SCAN_MESSAGES:
         raise ProductError("scan_limit_invalid")
     if not 1 <= int(args.return_limit) <= MAX_RETURN_MESSAGES:
@@ -1206,7 +1210,12 @@ def _context_result_raw(args: argparse.Namespace) -> dict[str, Any]:
     around_s = _parse_time(args.around, default=cutoff_s) if args.around else None
     contains = args.contains
     self_only = bool(getattr(args, "self_only", None))
+    chat_type = getattr(args, "chat_type", None)
     if cursor is not None:
+        if "chatType" in cursor:
+            if chat_type is not None and chat_type != cursor["chatType"]:
+                raise ProductError("context_cursor_query_mismatch")
+            chat_type = cursor["chatType"]
         cursor_self_only = cursor.get("selfOnly", False)
         if (
             getattr(args, "self_only", None) is not None
@@ -1246,7 +1255,7 @@ def _context_result_raw(args: argparse.Namespace) -> dict[str, Any]:
         account=cursor["account"] if cursor is not None else args.account,
         query=args.contact,
         cutoff_s=cutoff_s,
-        chat_type=getattr(args, "chat_type", None),
+        chat_type=chat_type,
         allow_partial=True,
         aliases_path=_aliases_path(_resolve_config_path(getattr(args, "config", None))),
     )
@@ -1257,6 +1266,11 @@ def _context_result_raw(args: argparse.Namespace) -> dict[str, Any]:
             cursor["identity"] != identity or cursor["contact"] != contact_binding
         ):
             raise ProductError("context_cursor_target_mismatch")
+        if part_cursor is not None and (
+            part_cursor["identity"] != identity
+            or (part_cursor["v"] == 2 and part_cursor["contact"] != contact_binding)
+        ):
+            raise ProductError("message_part_source_changed")
         fetch_options: dict[str, Any] = {}
         if cursor is not None:
             fetch_options["before_key"] = cursor["before"]
@@ -1324,6 +1338,7 @@ def _context_result_raw(args: argparse.Namespace) -> dict[str, Any]:
                         "contains": contains,
                         "around": around_s,
                         "before": list(next_key),
+                        **({"chatType": chat_type} if chat_type else {}),
                         **({"selfOnly": True} if self_only else {}),
                     }
                 )
@@ -1528,6 +1543,7 @@ def _context_result(args: argparse.Namespace) -> dict[str, Any]:
         )
     }
     query["account"] = result["account"]
+    query["chat_type"] = getattr(copied, "chat_type", None)
 
     def segment(value, path, descriptors, native):
         if isinstance(value, dict):
@@ -1541,8 +1557,9 @@ def _context_result(args: argparse.Namespace) -> dict[str, Any]:
         if isinstance(value, str) and len(value.encode("utf-8")) > budget // 8:
             preview = value[:2048]
             continuation = {
-                "v": 1,
+                "v": 2,
                 "identity": result["accountIdentityCommitment"],
+                "contact": _sha256(result["contact"]["nativeId"].encode("utf-8")),
                 "native": native,
                 "path": path,
                 "sha256": _sha256(value.encode("utf-8")),
@@ -1588,11 +1605,13 @@ def command_message_part(args: argparse.Namespace) -> int:
         cursor = json.loads(
             base64.b64decode(args.cursor, altchars=b"-_", validate=True)
         )
+        fields = {"v", "identity", "native", "path", "sha256", "query", "offset"}
+        if isinstance(cursor, dict) and cursor.get("v") == 2:
+            fields.add("contact")
         if (
             not isinstance(cursor, dict)
-            or set(cursor)
-            != {"v", "identity", "native", "path", "sha256", "query", "offset"}
-            or cursor["v"] != 1
+            or set(cursor) != fields
+            or cursor["v"] not in (1, 2)
             or type(cursor["offset"]) is not int
             or cursor["offset"] < 0
             or not isinstance(cursor["path"], list)
@@ -1615,9 +1634,12 @@ def command_message_part(args: argparse.Namespace) -> int:
             "return_limit",
             "self_only",
         }
+        if cursor["v"] == 2:
+            allowed.add("chat_type")
         if (
             not isinstance(query, dict)
             or set(query) != allowed
+            or query.get("chat_type") not in (None, "group", "private")
             or query["account"] != args.account
             or query["contact"] != args.contact
         ):
@@ -1629,9 +1651,7 @@ def command_message_part(args: argparse.Namespace) -> int:
     request = argparse.Namespace()
     vars(request).update(query)
     request.config = args.config
-    result = _context_result_raw(request)
-    if result["accountIdentityCommitment"] != cursor["identity"]:
-        raise ProductError("message_part_source_changed")
+    result = _context_result_raw(request, part_cursor=cursor)
     matches = [
         m
         for m in [*result["messages"], *result.get("quotedMessages", [])]

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from functools import wraps
 from types import SimpleNamespace
 import base64
@@ -18,6 +18,7 @@ import binascii
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 import hashlib
+import heapq
 import hmac
 import importlib.util
 import io
@@ -27,6 +28,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -1703,6 +1705,166 @@ def command_message_part(args: argparse.Namespace) -> int:
         else None,
     }
     sys.stdout.buffer.write(_canonical_bytes(receipt))
+    return 0
+
+
+def _history_account(root, identity, slot, aliases, args, since, until, stack):
+    """Read already completed local snapshots only. Never open a live source."""
+    from wechat_plaincache import PlaintextCacheEntry
+    from wechat_source import (
+        _TYPE_NAMES, _base_message_type, _message_content_projection,
+        _message_sender_role, _quote_identities,
+    )
+
+    gaps, times, messages = [], {}, []
+    result = dict(account=slot, status="partial", snapshotTimes=times, gaps=gaps,
+                  messages=messages, hasMore=False)
+
+    def opened(source):
+        entry = PlaintextCacheEntry(root, identity, source)
+        if not entry.metadata_path.is_file() or not entry.acquire(timeout=0.5):
+            gaps.append(source + ":missing_or_busy")
+            return None
+        stack.callback(entry.release)
+        meta = entry.read_metadata() or {}
+        if (meta.get("source") != source or meta.get("state") != "clean"
+                or meta.get("checkPending") is not False or not entry.plain.is_file()
+                or not isinstance(meta.get("updatedAtS"), int) or meta["updatedAtS"] <= 0):
+            gaps.append(source + ":not_ready")
+            return None
+        conn = sqlite3.connect(entry.plain.as_uri() + "?mode=ro&immutable=1", uri=True)
+        stack.callback(conn.close)
+        conn.row_factory = sqlite3.Row
+        times[source] = _paced_moment(meta["updatedAtS"])
+        return conn
+
+    name = args.contact.strip()
+    ids = {a["nativeId"] for a in aliases if a["account"] == slot
+           and _loose_name(a["name"]) == _loose_name(name)}
+    if name in ("文件传输助手", "filehelper"):
+        ids = {"filehelper"}
+    else:
+        contacts = opened("contact/contact.db")
+        if contacts is not None:
+            ids.update(r[0] for r in contacts.execute(
+                "SELECT username FROM contact WHERE username=?1 OR remark=?1 "
+                "OR nick_name=?1 OR alias=?1", (name,)) if r[0])
+            if name in ids:
+                ids = {name}
+    if len(ids) != 1:
+        return dict(result, status="needs_choice" if ids else "contact_not_in_snapshot",
+                    candidates=sorted(ids))
+    result["nativeId"] = native = ids.pop()
+    table = "Msg_" + hashlib.md5(native.encode("utf-8"), usedforsecurity=False).hexdigest()
+    shards = set()
+    for path in (root / identity).glob("*/metadata.json"):
+        try:
+            source = (_read_json(path) or {}).get("source")
+        except ProductError:
+            gaps.append("metadata_unreadable")
+            continue
+        match = re.fullmatch(r"message/message_([0-9]+)\.db", str(source))
+        if match and PlaintextCacheEntry(root, identity, source).metadata_path == path:
+            shards.add(int(match[1]))
+
+    def rows(db, index):
+        try:
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone():
+                for row in db.execute(
+                    f'SELECT m.*, n.user_name AS sender FROM "{table}" m '
+                    "LEFT JOIN Name2Id n ON n.rowid=m.real_sender_id "
+                    "WHERE m.create_time BETWEEN ? AND ? "
+                    "ORDER BY m.create_time DESC, m.sort_seq DESC, m.local_id DESC", (since, until)
+                ):
+                    yield row, index
+        except sqlite3.Error:
+            gaps.append(f"message_{index}:unreadable")
+
+    streams = []
+    for index in sorted(shards):
+        db = opened(f"message/message_{index}.db")
+        if db is not None:
+            streams.append(rows(db, index))
+    if not streams:
+        return dict(result, status="snapshot_unavailable")
+    if len(shards) != max(shards) + 1:
+        gaps.append("message_shards_missing")
+
+    seen, matched, budget = set(), 0, MAX_OUTPUT_BYTES // 2
+    keyword = (args.contains or "").casefold()
+
+    def order(item):
+        row, _ = item
+        return row["create_time"], row["sort_seq"] or 0, row["local_id"]
+
+    for row, index in heapq.merge(*streams, key=order, reverse=True):
+        server = str(row["server_id"] or "")
+        if server and server != "0":
+            if server in seen:
+                continue
+            seen.add(server)
+        kind = _base_message_type(row["local_type"])
+        text, payloads, gap = _message_content_projection(row, kind)
+        if keyword and keyword not in (text or "").casefold():
+            continue
+        matched += 1
+        if matched <= args.offset:
+            continue
+        role, direction, _ = _message_sender_role(row["status"], kind, row["real_sender_id"], None)
+        message = dict(createTime=row["create_time"], time=_paced_moment(row["create_time"]), serverId=server or None,
+                       localId=row["local_id"], shard=index, type=_TYPE_NAMES.get(kind, "unknown"),
+                       senderUsername=row["sender"], senderRole=role, direction=direction,
+                       content=text[:MAX_AI_ITEM_CHARS] if text else None)
+        if kind == 34 and text:
+            message.update(contentSource="wechat_native_cache", verbatimVerified=False)
+        if text and len(text) > MAX_AI_ITEM_CHARS:
+            message["truncated"] = True
+        if gap:
+            message["contentGap"] = gap
+        if kind == 49:
+            refs = [_quote_identities(t) for t in payloads]
+            quote_ids = set().union(*(ids for ids in refs if ids))
+            if len(quote_ids) == 1:
+                message["quote"] = {"platformMessageId": quote_ids.pop()}
+            elif quote_ids or None in refs:
+                message["quoteGap"] = "quote_identity_conflict" if quote_ids else "quote_identity_unresolved"
+        budget -= len(_canonical_bytes(message))
+        if len(messages) >= args.return_limit or budget < 0:
+            result.update(hasMore=True, nextOffset=args.offset + len(messages))
+            break
+        messages.append(message)
+    messages.reverse()
+    return result
+
+
+def command_history(args: argparse.Namespace) -> int:
+    from wechat_plaincache import resolve_cache_root
+
+    _check_personal_access()
+    root = resolve_cache_root(_plaintext_cache_setting())
+    if root is None:
+        raise ProductError("snapshot_disabled")
+    since = _parse_time(args.since, default=0)
+    until = _parse_time(args.until, default=int(time.time()))
+    if not args.contact.strip() or since > until or not 1 <= args.return_limit <= MAX_RETURN_MESSAGES or args.offset < 0:
+        raise ProductError("history_query_invalid")
+    path = _resolve_config_path(None)
+    config, aliases = _read_config(path), _read_aliases(_aliases_path(path))
+    slots = ACCOUNT_LABELS if args.account == "both" else (args.account,)
+    if len({item["expected_source_identity_sha256"] for item in config.values()}) != len(config):
+        raise ProductError("duplicate_account_binding")
+    results = []
+    for slot in slots:
+        try:
+            identity = _account_config(config, slot)["expected_source_identity_sha256"][7:]
+            with ExitStack() as stack:
+                results.append(_history_account(root.resolve(), identity, slot, aliases, args, since, until, stack))
+        except (OSError, sqlite3.Error, ProductError) as exc:
+            results.append(dict(account=slot, status="snapshot_unavailable",
+                                error=str(exc) if isinstance(exc, ProductError) else type(exc).__name__))
+    _check_personal_access()
+    sys.stdout.buffer.write(_canonical_bytes(dict(status="partial", live=False, source="local_snapshot",
+                                                 since=since, until=until, accounts=results)))
     return 0
 
 
@@ -5809,6 +5971,16 @@ def parser() -> argparse.ArgumentParser:
     context = commands.add_parser("context", help="read one bounded chat context")
     _add_context_arguments(context, reading=True)
     context.set_defaults(handler=command_context)
+
+    history = commands.add_parser("history", help="look up one chat in existing offline snapshots")
+    history.add_argument("--account", choices=(*ACCOUNT_LABELS, "both"), required=True)
+    history.add_argument("--contact", required=True)
+    history.add_argument("--contains")
+    history.add_argument("--since")
+    history.add_argument("--until")
+    history.add_argument("--return-limit", type=int, default=20)
+    history.add_argument("--offset", type=int, default=0)
+    history.set_defaults(handler=command_history)
 
     changes = commands.add_parser(
         "changes",

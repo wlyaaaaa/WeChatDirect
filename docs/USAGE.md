@@ -291,6 +291,19 @@ wechat-direct verify-export --output "<export-directory>"
 
 需要更多选项时先运行 `wechat-direct doctor --help` 或 `wechat-direct verify-export --help`。`doctor` 应用于确认 Windows、Python、配置入口和所需本地依赖；`verify-export` 只读检查联系人档案、朋友圈快照、阅读包和保全包，验证文件哈希、大小、账号绑定及媒体关系。旧阅读包没有总清单时只报告其实际可验证范围，不把较弱的旧格式当成新格式完整验证。它不会重写、补齐或修复任何文件。它们都只报告检查结果，不代替用户决定账号、对象或公开分享范围。
 
+### 在后台按账号查已有记录
+
+常规读取缺件时，用 `history` 在原地只读本工具已经保存好的记录。无需打开客户端或聊天，不调用实时读取，不会补齐新消息、取媒体或生成副本。
+
+```powershell
+wechat-direct history --account both --contact "文件传输助手" --return-limit 10
+wechat-direct history --account primary --contact "<准确称呼或会话名>" --contains "<关键词>" --since "2026-09-01" --until "2026-09-30T23:59:59"
+```
+
+- 只查一个号用 `primary` 或 `secondary`，明确查两个号才用 `both`，逐号看 `accounts`。按已登记称呼、备注、昵称、微信号或原生标识精确查找。重名时 `needs_choice` 仅列候选，核准对象后用原生标识重查。查不到时不能断定对方不在通讯录。
+- 起止时刻都包含，未指定时区按北京时间。关键词只匹配可读正文。最近一页按时间正序返回，默认每号 20 条，最多 80 条。`hasMore` 为真时，保留同一条件，按该号的 `nextOffset` 传 `--offset` 继续往前查。各份记录的时间变了要重新查首页。
+- 结果总是 `live=false`、`partial`。`snapshotTimes` 是各份记录的更新时间，不能当作完整收齐的截止时刻。缺件、占用、未就绪的部分见 `gaps`。媒体类型只说明有这条消息。不要把没命中说成没发过，也不能用这里的记录证明当前登录、实时计数或最新消息正常。
+
 ### 在后台查已加载的消息
 
 按人查消息时，如果本地查询缺件，可在电脑 MCP 的 PowerShell 中进入项目目录，执行 `.\Read-WeChatWindow.ps1 -Contact '文件传输助手'`，把例子换成点名会话的准确显示名。它只读已登录客户端提供的辅助功能信息，不切窗口、不点开会话、不滚动、不发送、不保存副本。已另存的档案可以单独查。

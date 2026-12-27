@@ -36,7 +36,10 @@ def write_local_message_count(output, path_for_read=Path):
     cutoff = int(datetime.now(LOCAL_TIMEZONE).timestamp())
     counts = {}
     for label in ACCOUNT_LABELS:
-        with _reader(_account_config(config, label), cutoff) as reader:
+        account = _account_config(config, label)
+        account["config_path"] = str(path_for_read(account["config_path"]))
+        account["local_state_path"] = str(path_for_read(account["local_state_path"]))
+        with _reader(account, cutoff) as reader:
             chat = reader._message_database_sources()
             if not chat:
                 raise ProductError("wechat_local_message_shards_missing")

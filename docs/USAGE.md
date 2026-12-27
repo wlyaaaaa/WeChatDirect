@@ -282,8 +282,6 @@ wechat-direct preserve --account primary --contact "<contact-or-group>" --lookba
 
 查不到新消息时，先用不带 `--environment-only` 的 `doctor`。`configuration.status=valid` 只说明账号清单格式正确。看 `configuration.filesPresentByAccount` 分清主号（`primary`）和副号（`secondary`）各自的来源配置（`sourceConfig`）与本机状态（`localState`）是否在位。两项都在也不代表能查到消息。这里只核对文件是否存在，不读取文件内容。缺件不说明聊天已丢失。
 
-用户只要查某人说过什么时，已登录的微信客户端也能按名字搜索。先核对当前账号和联系人，只在点名范围内查看。搜索结果不代表完整历史，切勿据此补报两账号消息总数。已另存的档案可单独核对。
-
 这两个命令用于安装后的环境/配置检查和导出完整性检查。典型调用为：
 
 ```powershell
@@ -292,6 +290,14 @@ wechat-direct verify-export --output "<export-directory>"
 ```
 
 需要更多选项时先运行 `wechat-direct doctor --help` 或 `wechat-direct verify-export --help`。`doctor` 应用于确认 Windows、Python、配置入口和所需本地依赖；`verify-export` 只读检查联系人档案、朋友圈快照、阅读包和保全包，验证文件哈希、大小、账号绑定及媒体关系。旧阅读包没有总清单时只报告其实际可验证范围，不把较弱的旧格式当成新格式完整验证。它不会重写、补齐或修复任何文件。它们都只报告检查结果，不代替用户决定账号、对象或公开分享范围。
+
+### 在后台查已加载的消息
+
+按人查消息时，如果本地查询缺件，可在电脑 MCP 的 PowerShell 中进入项目目录，执行 `.\Read-WeChatWindow.ps1 -Contact '文件传输助手'`，把例子换成点名会话的准确显示名。它只读已登录客户端提供的辅助功能信息，不切窗口、不点开会话、不滚动、不发送、不保存副本。已另存的档案可以单独查。
+
+- `loaded_rows` 是当前会话已加载的片段。只有 `text` 是文字正文，`separator` 是分隔行，`label` 可能只写了“图片”，不能据此描述图片。时间分隔行不等于每条消息的精确时间。
+- `preview_only` 只有会话列表的预览，可能截断。没看到、重名、窗口变化或没有可读窗口时说明缺口。所有结果都只覆盖一部分，不能证明“没发过”或代替消息总数。
+- 按窗口分别返回。`windowProcessId` 只区分本次打开的窗口。不能用它或联系人名字认定主号、副号或发送者。限定账号时先核实目标窗口，再用 `-WindowProcessId` 限定。核不实时不混用两边的内容。
 
 ### `helper`：原生按次动作与任务内会话
 

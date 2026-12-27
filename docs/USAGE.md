@@ -282,6 +282,8 @@ wechat-direct preserve --account primary --contact "<contact-or-group>" --lookba
 
 查不到新消息时，先用不带 `--environment-only` 的 `doctor`。`configuration.status=valid` 只说明账号清单格式正确。看 `configuration.filesPresentByAccount` 分清主号（`primary`）和副号（`secondary`）各自的来源配置（`sourceConfig`）与本机状态（`localState`）是否在位。两项都在也不代表能查到消息。这里只核对文件是否存在，不读取文件内容。缺件不说明聊天已丢失。
 
+用户只要查某人说过什么时，已登录的微信客户端也能按名字搜索。先核对当前账号和联系人，只在点名范围内查看。搜索结果不代表完整历史，切勿据此补报两账号消息总数。已另存的档案可单独核对。
+
 这两个命令用于安装后的环境/配置检查和导出完整性检查。典型调用为：
 
 ```powershell
@@ -290,28 +292,6 @@ wechat-direct verify-export --output "<export-directory>"
 ```
 
 需要更多选项时先运行 `wechat-direct doctor --help` 或 `wechat-direct verify-export --help`。`doctor` 应用于确认 Windows、Python、配置入口和所需本地依赖；`verify-export` 只读检查联系人档案、朋友圈快照、阅读包和保全包，验证文件哈希、大小、账号绑定及媒体关系。旧阅读包没有总清单时只报告其实际可验证范围，不把较弱的旧格式当成新格式完整验证。它不会重写、补齐或修复任何文件。它们都只报告检查结果，不代替用户决定账号、对象或公开分享范围。
-
-### 在后台按账号查已有记录
-
-常规读取缺件时，用 `history` 在原地只读本工具已经保存好的记录。无需打开客户端或聊天，不调用实时读取，不会补齐新消息、取媒体或生成副本。
-
-```powershell
-wechat-direct history --account both --contact "文件传输助手" --return-limit 10
-wechat-direct history --account primary --contact "<准确称呼或会话名>" --contains "<关键词>" --since "2026-09-01" --until "2026-09-30T23:59:59"
-```
-
-- 只查一个号用 `primary` 或 `secondary`，明确查两个号才用 `both`，逐号看 `accounts`。按已登记称呼、备注、昵称、微信号或原生标识精确查找。重名时 `needs_choice` 仅列候选，核准对象后用原生标识重查。查不到时不能断定对方不在通讯录。
-- 起止时刻都包含，未指定时区按北京时间。关键词只匹配可读正文。最近一页按时间正序返回，默认每号 20 条，最多 80 条。`hasMore` 为真时，保留同一条件，按该号的 `nextOffset` 传 `--offset` 继续往前查。各份记录的时间变了要重新查首页。
-- 结果总是 `live=false`、`partial`。`snapshotTimes` 是各份记录的更新时间，不能当作完整收齐的截止时刻。缺件、占用、未就绪的部分见 `gaps`。媒体类型只说明有这条消息。不要把没命中说成没发过，也不能用这里的记录证明当前登录、实时计数或最新消息正常。
-
-### 在后台查已加载的消息
-
-按人查消息时，如果本地查询缺件，可在电脑 MCP 的 PowerShell 中进入项目目录，执行 `.\Read-WeChatWindow.ps1 -Contact '文件传输助手'`，把例子换成点名会话的准确显示名。它只读已登录客户端提供的辅助功能信息，不切窗口、不点开会话、不滚动、不发送、不保存副本。已另存的档案可以单独查。
-
-- `loaded_rows` 是当前会话已加载的片段。只有 `text` 是文字正文，`separator` 是分隔行，`label` 可能只写了“图片”，不能据此描述图片。时间分隔行不等于每条消息的精确时间。
-- `preview_only` 只有会话列表的预览，可能截断。没看到、重名、窗口变化或没有可读窗口时说明缺口。所有结果都只覆盖一部分，不能证明“没发过”或代替消息总数。
-- 按窗口分别返回。`windowProcessId` 只区分本次打开的窗口。不能用它或联系人名字认定主号、副号或发送者。限定账号时先核实目标窗口，再用 `-WindowProcessId` 限定。核不实时不混用两边的内容。
-- 当“文件传输助手”已经显示时，查询它会把可见的一串消息与两份已绑定的本机记录逐条比对。`historyMatch` 只在连续消息的类型、多个时间点和可见文字唯一吻合时给出匹配的账号。它只说明这段内容和哪份历史相同。新来的消息不参与旧记录的比对。关窗、重新登录后要重核，不能据此授权发送或管理账号。
 
 ### `helper`：原生按次动作与任务内会话
 

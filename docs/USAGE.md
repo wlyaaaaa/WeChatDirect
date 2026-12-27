@@ -282,8 +282,6 @@ wechat-direct preserve --account primary --contact "<contact-or-group>" --lookba
 
 查不到新消息时，先用不带 `--environment-only` 的 `doctor`。`configuration.status=valid` 只说明账号清单格式正确。看 `configuration.filesPresentByAccount` 分清主号（`primary`）和副号（`secondary`）各自的来源配置（`sourceConfig`）与本机状态（`localState`）是否在位。两项都在也不代表能查到消息。这里只核对文件是否存在，不读取文件内容。缺件不说明聊天已丢失。
 
-用户只要查某人说过什么时，已登录的微信客户端也能按名字搜索。先核对当前账号和联系人，只在点名范围内查看。搜索结果不代表完整历史，切勿据此补报两账号消息总数。已另存的档案可单独核对。
-
 这两个命令用于安装后的环境/配置检查和导出完整性检查。典型调用为：
 
 ```powershell

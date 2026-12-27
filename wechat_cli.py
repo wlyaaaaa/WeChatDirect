@@ -2250,16 +2250,20 @@ def command_doctor(args: argparse.Namespace) -> int:
             )
             errors.append("doctor_configuration_" + configuration["status"])
         else:
-            source_present = sum(
-                Path(item["config_path"]).is_file() for item in config.values()
-            )
-            state_present = sum(
-                Path(item["local_state_path"]).is_file() for item in config.values()
-            )
+            files = {
+                label: {
+                    "sourceConfig": Path(item["config_path"]).is_file(),
+                    "localState": Path(item["local_state_path"]).is_file(),
+                }
+                for label, item in config.items()
+            }
+            source_present = sum(pair["sourceConfig"] for pair in files.values())
+            state_present = sum(pair["localState"] for pair in files.values())
             configuration.update(
                 {
                     "status": "valid",
                     "configuredAccounts": len(config),
+                    "filesPresentByAccount": files,
                     "sourceConfigFilesPresent": source_present,
                     "localStateFilesPresent": state_present,
                 }

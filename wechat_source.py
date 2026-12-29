@@ -991,33 +991,24 @@ def _sqlite_schema_message_tables_once(
                 wal_stream.close()
 
 
-def _sqlite_schema_contains_table_once(
-    source: Path,
-    table: str,
-    master_hex: str,
-) -> tuple[bool, int]:
-    table_names, pages_read = _sqlite_schema_message_tables_once(
-        source,
-        master_hex,
-        wanted_tables=frozenset({table}),
-    )
-    return table in table_names, pages_read
+def _message_table_name(session_native_id: str) -> str:
+    return "Msg_" + hashlib.md5(session_native_id.encode("utf-8"), usedforsecurity=False).hexdigest()
 
 
-def _sqlite_schema_contains_table(
+def _sqlite_schema_message_tables(
     source: Path,
-    table: str,
+    tables: frozenset[str],
     *,
     master_hex: str,
-) -> tuple[bool, int]:
-    if re.fullmatch(r"Msg_[0-9a-f]{32}", table) is None:
+) -> tuple[set[str], int]:
+    if any(re.fullmatch(r"Msg_[0-9a-f]{32}", name) is None for name in tables):
         raise SnapshotCopyError("message table name is invalid")
     wal = source.with_name(source.name + "-wal")
     last_error: SnapshotCopyError | None = None
     for _attempt in range(3):
         before = (_file_signature(source), _file_signature(wal))
         try:
-            result = _sqlite_schema_contains_table_once(source, table, master_hex)
+            result = _sqlite_schema_message_tables_once(source, master_hex, wanted_tables=tables)
         except SnapshotCopyError as exc:
             last_error = exc
             if before == (_file_signature(source), _file_signature(wal)):
@@ -1632,6 +1623,9 @@ def _iter_cursor_pages(
 class DirectWeChatReader:
     """Source-local WeChat reader with no helper process or HTTP dependency."""
 
+    # A search uses its own reader. Resolve attachments only on a context read.
+    include_media = True
+
     def __init__(
         self,
         *,
@@ -1994,12 +1988,7 @@ class DirectWeChatReader:
 
         if not isinstance(session_native_id, str) or not session_native_id:
             raise ValueError("contact_source_identity_invalid")
-        table = (
-            "Msg_"
-            + hashlib.md5(
-                session_native_id.encode("utf-8"), usedforsecurity=False
-            ).hexdigest()
-        )
+        table = _message_table_name(session_native_id)
         message_sources = self._message_sources_for_table(table)
         source_catalog = [
             source.relative_to(self._storage).as_posix() for source in message_sources
@@ -2058,11 +2047,20 @@ class DirectWeChatReader:
             if path.name.casefold() in {"contact.db", "session.db"}
         ))
 
-    @read_stage("shardProbe")
     def _message_sources_for_table(self, table: str) -> tuple[Path, ...]:
-        cached = self._message_table_sources_cache.get(table)
-        if cached is not None:
-            return cached
+        if table not in self._message_table_sources_cache:
+            self._locate_message_tables(frozenset({table}))
+        return self._message_table_sources_cache[table]
+
+    def prepare_text_search(self, sessions: Iterable[str]) -> None:
+        """Use this reader only for text. Locate all requested chats in a single pass."""
+        self.include_media = False
+        tables = frozenset(map(_message_table_name, sessions))
+        if tables:
+            self._locate_message_tables(tables)
+
+    @read_stage("shardProbe")
+    def _locate_message_tables(self, tables: frozenset[str]) -> None:
         for _attempt in range(3):
             candidates = self._message_database_sources()
             before = {
@@ -2075,20 +2073,20 @@ class DirectWeChatReader:
             # Across pages reuse only the verified table locations, never an open
             # snapshot. Include non-matching shards: the table can appear there.
             catalog = getattr(self, "_context_catalog", None)
-            previous = catalog.get(table) if catalog is not None else None
+            previous = catalog.get(next(iter(tables))) if catalog is not None and len(tables) == 1 else None
             reuse = previous is not None and previous[0] == before
-            selected: list[Path] = list(previous[1]) if reuse else []
+            selected = {table: list(previous[1]) if reuse else [] for table in tables}
             probe_pages: dict[Path, int] = {}
             for source in (() if reuse else candidates):
                 count_read("shardsProbed")
-                exists, pages_read = _sqlite_schema_contains_table(
+                found, pages_read = _sqlite_schema_message_tables(
                     source,
-                    table,
+                    tables,
                     master_hex=self._master_hex,
                 )
                 probe_pages[source] = pages_read
-                if exists:
-                    selected.append(source)
+                for table in found:
+                    selected[table].append(source)
             after_candidates = self._message_database_sources()
             after = {
                 source: (
@@ -2102,12 +2100,13 @@ class DirectWeChatReader:
                     raise DirectSchemaError("message_database_unavailable")
                 if reuse:
                     count_read("catalogReuses")
-                result = tuple(selected)
                 self._message_schema_probe_pages.update(probe_pages)
-                self._message_table_sources_cache[table] = result
-                if catalog is not None:
-                    catalog[table] = (before, result)
-                return result
+                for table, sources in selected.items():
+                    result = tuple(sources)
+                    self._message_table_sources_cache[table] = result
+                    if catalog is not None:
+                        catalog[table] = (before, result)
+                return
         raise SnapshotCopyError(
             "message shards changed throughout bounded catalog retries"
         )
@@ -4029,6 +4028,8 @@ class DirectWeChatReader:
         *,
         exact_lookup_only: bool = False,
     ) -> list[dict[str, Any]]:
+        if not self.include_media:
+            return []
         base_type = _base_message_type(row["local_type"])
         kind = _TYPE_NAMES.get(base_type or -1)
         if kind == "app":
@@ -4516,12 +4517,7 @@ class DirectWeChatReader:
         normalized_id = str(server_id).strip()
         if not normalized_id:
             raise ValueError("message_server_id_invalid")
-        table = (
-            "Msg_"
-            + hashlib.md5(
-                session_native_id.encode("utf-8"), usedforsecurity=False
-            ).hexdigest()
-        )
+        table = _message_table_name(session_native_id)
         messages = self._private_messages_by_server_ids(
             session_native_id=session_native_id,
             message_table=table,
@@ -4571,12 +4567,7 @@ class DirectWeChatReader:
         if (before_key is not None and around_s is None and since_sort_seq is None
                 and before_key[0] and 0 <= before_key[1] < end_s):
             upper_s = before_key[1]
-        table = (
-            "Msg_"
-            + hashlib.md5(
-                session_native_id.encode("utf-8"), usedforsecurity=False
-            ).hexdigest()
-        )
+        table = _message_table_name(session_native_id)
         quoted_table = _quote_identifier(table)
 
         def newest_key(item: tuple[Path, sqlite3.Row]) -> tuple[Any, ...]:

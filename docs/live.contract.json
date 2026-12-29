@@ -2,7 +2,7 @@
   "v": 1,
   "id": "wechatdirect",
   "name": "微信收发室",
-  "about": "AI 读电脑微信、按授权替本人收发，并把点名的聊天存成档案。",
+  "about": "AI 跨主副号的群聊和私聊找原话、读前后文，按授权收发，按指定对象存档。",
   "headline": "messages",
   "tasks": [],
   "skills": [

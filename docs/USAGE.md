@@ -1,6 +1,6 @@
 # WeChatDirect
 
-WeChatDirect 主要供 AI 调用，是一个 Windows-only 的本地工具：从当前电脑上已登录的 WeChat 本地数据库和缓存中，读取一段有界的聊天或朋友圈上下文，并按需生成本机导出或保全文件。命令以结构化 JSON 表达消息、读取范围、缺口和下一步，便于 AI 判断本次结果能支持什么结论。
+WeChatDirect 供 AI 在 Windows 电脑上查微信。可以跨主副号的群聊和私聊找原话，读取一段聊天或朋友圈上下文，按需生成本机导出或保全文件。退出登录后仍可查本地留存的消息。命令用 JSON 返回消息、读取范围和缺口。
 
 它面向其他项目交付同一份有序消息和真实可读的媒体：保留发送者、引用关系，以及每次图片、表情包和其他附件出现的位置。媒体含义由消费项目和 AI 在实际读取后理解。HTML 只是可选查看方式，不是 AI 的输入要求或运行依赖。
 
@@ -100,6 +100,23 @@ wechat-direct identity-commitments --config-path "<source-config.json>" --local-
 ## 命令
 
 下面的 `primary`、`secondary` 是示例配置中的隔离槽位名，不代表真实账号；`<contact>`、`<group>`、`<locator>` 和 `<output>` 都必须替换为当前结果中的值。除 `--help` 的帮助文本外，正常完成和可由 Python 捕获的命令/参数失败会在 stdout 输出一份 JSON 回执或结果；进程被强制终止时不能保证回执。
+
+### `search` 跨账号、群聊和私聊找消息
+
+忘记在哪儿说过时，先找可能的聊天，再回到原话。以下使用虚构的例会安排。
+
+```powershell
+wechat-direct search --account both --since 2026-06-01 --until 2026-06-30 --keyword "例会 周三" --keyword "开会 星期三" --by-chat
+wechat-direct search --account primary --chat-type private --keyword "会议" --self-only
+wechat-direct context --account <命中的账号> --contact "<命中的 contact>" --around "<命中的 time>" --return-limit 15
+```
+
+- 默认查已配置的主副号（`both`），可限定 `primary` 或 `secondary`。默认一起查群聊和私聊，含隐藏会话。限定类型用 `--chat-type group` 或 `--chat-type private`。公众号会话不在其中。`--self-only` 保留本人和归属待定的消息。
+- 默认从查询截止时间向前查 7 天。`--since` 和 `--until` 含两端，未写时区按北京时间，截止只写日期时含当天，最晚查到调用时。按次读本机当前会话表中最近活动不早于起点或活动时间不明的聊天，分批读完时间窗。不会建立常驻索引、发消息或下载附件。
+- 同一个 `--keyword` 内用空格隔开的词须在同一条消息出现，顺序不限。重复给出 `--keyword` 表示任一组命中即可。忽略英文大小写、兼容全半角，同一条只计一次。只记得大意时由 AI 拆词、换说法。分散在几条里的话可先搜一个特征词，再读前后文。
+- 默认从新到旧返回 20 条，`--limit` 可选 1–80。`--by-chat` 每个聊天列最新一条和该聊天的命中数 `chatMatches`。总数见 `totalMatches` 和 `matchingChats`。同名聊天、同一群在两个号的记录分开。继续读时沿用原条件和返回的 `since`、`until`，把 `nextOffset` 传给 `--offset`，为 null 时读完。每次重新查询，期间补入或撤回的旧消息会影响排序。
+- `hits` 含账号、聊天、发送者、北京时间、消息定位和原文片段。用同一项的 `account`、`contact`、`time` 交给 `context`，核对 `nativeId`，需要时追看引用和媒体。查约定后续变化还可使用 `commitment-timeline`。
+- 只匹配可读文字，包括微信已缓存的语音转写，转写未经逐字核听。图片文字、未转写的语音和附件内部不参与检索。按账号查看 `loginStatus`、候选聊天的最近活动时间 `latestSessionTime`、本机缺消息表的会话数 `noLocalHistory`、无文字条数 `withoutText`、正文解析缺口 `unreadableContent` 和读取失败 `failedChats`。部分失败保留其余结果。未命中仅说明所查本机可读文字里没找到，不能推断手机、已移除的会话或未同步记录也没有。
 
 ### `context`：读取一段聊天上下文
 

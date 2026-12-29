@@ -1,9 +1,8 @@
 """Thin per-call CLI for direct local WeChat reads.
 
 The CLI has no database, daemon, queue, background sync, event model or user
-profile.  A caller names an account and contact, receives one bounded native
-message window, and may explicitly materialize its bound media for downstream
-readers or create a one-off preservation bundle.
+profile. A caller can search local sessions, read a bounded window of one
+chat and explicitly materialize its bound media or a preservation bundle.
 """
 
 from __future__ import annotations
@@ -20,15 +19,18 @@ import binascii
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 import hashlib
+import heapq
 import hmac
 import importlib.util
 import io
+from itertools import groupby
 import json
 import mimetypes
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -41,6 +43,7 @@ import wechat_paced as paced
 from wechat_source import (
     DirectWeChatReader,
     MediaNotOpenableError,
+    SessionMessageDatabaseMissingError,
     WeChatDirectError,
     count_read,
     load_direct_source_identity,
@@ -651,6 +654,167 @@ def command_changes(args: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+def _search_text(message, group):
+    text = str(message.get("content") or "")
+    if group and message.get("senderUsername"):
+        text = text.removeprefix(message["senderUsername"] + ":\n")
+    return text
+
+
+def _search_excerpt(text, position):
+    # Keep the original spelling and include a hit even in a very long message.
+    start = max(0, min(position - 80, len(text) - 320))
+    end = start + 320
+    return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
+def _search_hits(reader, label, args, since, until, terms, counts):
+    """Scan one account with a single reader. Page keys never cross chat boundaries."""
+    discovery = _changes_account_result(
+        reader, account=label, since_s=since, until_s=until,
+        cutoff_s=reader.snapshot_cutoff_s,
+    )
+    sessions = [
+        chat for chat in discovery["sessions"]
+        if chat["sessionType"] in ("group", "contact")
+        and (not args.chat_type or (chat["sessionType"] == "group") == (args.chat_type == "group"))
+    ]
+    latest = max((chat["lastTimestamp"] or 0 for chat in sessions), default=0)
+    counts.update(
+        accountIdentityCommitment=discovery["accountIdentityCommitment"],
+        latestSessionTime=_paced_moment(latest) if latest else None,
+        candidateChats=len(sessions), searchedChats=0, noLocalHistory=0,
+        scannedMessages=0, unreadableContent=0, withoutText=0, matches=0, matchingChats=0,
+        labelGaps=len(discovery["gaps"]), failedChats=0, failures=[],
+    )
+    reader.prepare_text_search(chat["nativeId"] for chat in sessions)
+    for chat in sessions:
+        group = chat["sessionType"] == "group"
+        native_id = chat["nativeId"]
+        before = members = None
+        while True:
+            try:
+                page = reader.fetch_messages(
+                    native_id, since_s=since, end_s=until, limit=MAX_SCAN_MESSAGES,
+                    allow_unindexed_time_fallback=True, before_key=before,
+                    self_only=args.self_only,
+                )
+            except SessionMessageDatabaseMissingError:
+                counts["noLocalHistory"] += 1
+                break
+            except (WeChatDirectError, StorageError, OSError, sqlite3.Error) as exc:
+                counts["failedChats"] += 1
+                if len(counts["failures"]) < 8:
+                    counts["failures"].append({"contact": native_id, "error": type(exc).__name__})
+                break
+            counts["scannedMessages"] += len(page["messages"])
+            for message in reversed(page["messages"]):
+                if message.get("contentGap"):
+                    counts["unreadableContent"] += 1
+                text = _search_text(message, group)
+                if not text:
+                    counts["withoutText"] += 1
+                    continue
+                folded = unicodedata.normalize("NFKC", text).casefold()
+                matched = [words for words in terms if all(word in folded for word in words)]
+                if not matched:
+                    continue
+                if members is None:
+                    counts["matchingChats"] += 1
+                    members = {}
+                    if group:
+                        try:
+                            members = {m["nativeId"]: m for m in reader.list_group_member_labels(native_id)}
+                        except (WeChatDirectError, sqlite3.Error, OSError):
+                            counts["labelGaps"] += 1
+                sender = _sender_receipt(message, contacts=members, selected_contact=chat, account=label)
+                counts["matches"] += 1
+                position = min(folded.index(word) for words in matched for word in words)
+                hit = {
+                    "account": label, "chatType": "group" if group else "private",
+                    "chat": chat["displayName"], "contact": native_id,
+                    "time": _paced_moment(message["createTime"]),
+                    "nativeId": _message_native_id(message),
+                    "sender": sender["displayName"], "senderRole": sender["role"],
+                    "senderId": sender["nativeId"], "type": message["type"],
+                    "excerpt": _search_excerpt(text, position),
+                    "matched": [" ".join(words) for words in matched],
+                }
+                for field in ("quote", "contentSource", "shardLocalIdentity"):
+                    if field in message:
+                        hit[field] = message[field]
+                yield (tuple(message["_pageKey"]), label, native_id), hit
+            if not page["sync"]["hasMore"]:
+                counts["searchedChats"] += 1
+                break
+            before = page["sync"]["nextBeforeKey"]
+
+
+def _latest_per_chat(hits):
+    # Input is contiguous by account and chat, newest first within each.
+    for _, matches in groupby(hits, key=lambda item: item[0][1:]):
+        key, newest = next(matches)
+        newest["chatMatches"] = 1 + sum(1 for _ in matches)
+        yield key, newest
+
+
+def command_search(args: argparse.Namespace) -> int:
+    terms = [tuple(_normalize_name(value).split()) for value in args.keyword]
+    if not all(terms):
+        raise ProductError("search_keyword_empty")
+    if not 1 <= args.limit <= MAX_RETURN_MESSAGES or args.offset < 0:
+        raise ProductError("search_page_invalid")
+    cutoff = int(time.time())
+    end = args.until
+    if end and re.fullmatch(r"\d{4}-\d{2}-\d{2}", end.strip()):
+        end = end.strip() + "T23:59:59"
+    requested_end = _parse_time(end, default=cutoff)
+    if args.offset and (not end or requested_end > cutoff):
+        raise ProductError("search_fixed_until_required", nextAction="reuse_first_page_since_and_until")
+    until = min(cutoff, requested_end)
+    since = _parse_time(args.since, default=until - 7 * 86400)
+    if since > until:
+        raise ProductError("time_window_reversed")
+    _check_personal_access()
+    config = _read_config(_resolve_config_path(args.config))
+    accounts = {}
+
+    def all_hits():
+        for label in (config if args.account == "both" else (args.account,)):
+            counts = accounts[label] = {}
+            try:
+                with _reader(_account_config(config, label), cutoff) as reader:
+                    counts["loginStatus"] = _changes_login_status(config, label)
+                    yield from _search_hits(reader, label, args, since, until, terms, counts)
+                incomplete = (counts["failedChats"] or counts["unreadableContent"]
+                              or (counts["candidateChats"] and not counts["searchedChats"]))
+                counts["status"] = "partial" if incomplete else "success"
+            except (ProductError, WeChatDirectError, StorageError, OSError, sqlite3.Error) as exc:
+                counts.update(status="failed", error=str(exc) if isinstance(exc, ProductError) else type(exc).__name__)
+
+    # Retain only the requested prefix across both accounts, never a transcript.
+    hits = all_hits()
+    if args.by_chat:
+        hits = _latest_per_chat(hits)
+    results = heapq.nlargest(args.offset + args.limit, hits, key=lambda pair: pair[0])
+    total = sum(item.get("matches", 0) for item in accounts.values())
+    chats = sum(item.get("matchingChats", 0) for item in accounts.values())
+    available = chats if args.by_chat else total
+    statuses = {item["status"] for item in accounts.values()}
+    status = "success" if statuses == {"success"} else "failed" if statuses == {"failed"} else "partial"
+    result = {
+        "format": "wechat-direct-search.v1", "status": status,
+        "scope": "current_local_sessions_readable_text",
+        "since": _paced_moment(since), "until": _paced_moment(until),
+        "selfOnly": args.self_only, "accounts": accounts, "totalMatches": total,
+        "byChat": args.by_chat, "matchingChats": chats,
+        "offset": args.offset, "nextOffset": len(results) if len(results) < available else None,
+        "hits": [hit for _, hit in results[args.offset:]],
+    }
+    sys.stdout.buffer.write(_canonical_bytes(result))
+    return 2 if status == "failed" else 0
 
 
 def _sender_role_counts(messages: list[Mapping[str, Any]]) -> dict[str, int]:
@@ -6039,6 +6203,20 @@ def parser() -> argparse.ArgumentParser:
                          help="write read stage timings and cache counts as JSON to stderr")
     context.set_defaults(handler=command_context)
 
+    search = commands.add_parser("search", help="find text across local group and private chats")
+    _add_config_argument(search)
+    search.add_argument("--account", choices=(*ACCOUNT_LABELS, "both"), default="both")
+    search.add_argument("--chat-type", choices=("group", "private"), help="default: both")
+    search.add_argument("--keyword", required=True, action="append",
+                        help="match all words in one message, in any order; repeat for alternatives")
+    search.add_argument("--since", help="inclusive ISO date/time, defaults to seven days before --until")
+    search.add_argument("--until", help="inclusive ISO date/time, date includes the full day")
+    search.add_argument("--self-only", action="store_true", help="retain self and unresolved senders")
+    search.add_argument("--by-chat", action="store_true", help="show the newest hit and count per chat")
+    search.add_argument("--limit", type=int, default=20, help="newest hits first, 1-80")
+    search.add_argument("--offset", type=int, default=0, help="skip hits; repeat the first page's --since and --until")
+    search.set_defaults(handler=command_search)
+
     timeline = commands.add_parser("commitment-timeline", help="trace agreement clues and quoted replies in one local chat")
     _add_chat_window_arguments(timeline, reading=True)
     timeline.add_argument("--limit", dest="scan_limit", type=int, default=120,
@@ -6261,6 +6439,9 @@ def _failure_details(exc: Exception) -> dict[str, Any]:
     elif reason in {
         "time_value_invalid",
         "time_window_reversed",
+        "search_keyword_empty",
+        "search_page_invalid",
+        "search_fixed_until_required",
         "scan_limit_invalid",
         "return_limit_invalid",
         "lookback_days_invalid",

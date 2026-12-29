@@ -23,7 +23,6 @@ import heapq
 import hmac
 import importlib.util
 import io
-from itertools import groupby
 import json
 import mimetypes
 import os
@@ -694,7 +693,7 @@ def _search_hits(reader, label, args, since, until, terms, counts):
     for chat in sessions:
         group = chat["sessionType"] == "group"
         native_id = chat["nativeId"]
-        before = members = None
+        before = members = newest = None
         while True:
             try:
                 page = reader.fetch_messages(
@@ -722,6 +721,11 @@ def _search_hits(reader, label, args, since, until, terms, counts):
                 matched = [words for words in terms if all(word in folded for word in words)]
                 if not matched:
                     continue
+                counts["matches"] += 1
+                if newest is not None:
+                    # Newest first across pages. Older hits only change the chat count.
+                    newest[1]["chatMatches"] += 1
+                    continue
                 if members is None:
                     counts["matchingChats"] += 1
                     members = {}
@@ -731,7 +735,6 @@ def _search_hits(reader, label, args, since, until, terms, counts):
                         except (WeChatDirectError, sqlite3.Error, OSError):
                             counts["labelGaps"] += 1
                 sender = _sender_receipt(message, contacts=members, selected_contact=chat, account=label)
-                counts["matches"] += 1
                 position = min(folded.index(word) for words in matched for word in words)
                 hit = {
                     "account": label, "chatType": "group" if group else "private",
@@ -746,22 +749,23 @@ def _search_hits(reader, label, args, since, until, terms, counts):
                 for field in ("quote", "contentSource", "shardLocalIdentity"):
                     if field in message:
                         hit[field] = message[field]
-                yield (tuple(message["_pageKey"]), label, native_id), hit
+                key = (tuple(message["_pageKey"]), label, native_id)
+                if args.by_chat:
+                    hit["chatMatches"] = 1
+                    newest = (key, hit)
+                else:
+                    yield key, hit
             if not page["sync"]["hasMore"]:
                 counts["searchedChats"] += 1
                 break
             before = page["sync"]["nextBeforeKey"]
-
-
-def _latest_per_chat(hits):
-    # Input is contiguous by account and chat, newest first within each.
-    for _, matches in groupby(hits, key=lambda item: item[0][1:]):
-        key, newest = next(matches)
-        newest["chatMatches"] = 1 + sum(1 for _ in matches)
-        yield key, newest
+        if newest is not None:
+            yield newest
 
 
 def command_search(args: argparse.Namespace) -> int:
+    from threading import Lock
+
     terms = [tuple(_normalize_name(value).split()) for value in args.keyword]
     if not all(terms):
         raise ProductError("search_keyword_empty")
@@ -780,26 +784,43 @@ def command_search(args: argparse.Namespace) -> int:
         raise ProductError("time_window_reversed")
     _check_personal_access()
     config = _read_config(_resolve_config_path(args.config))
-    accounts = {}
+    labels = tuple(config) if args.account == "both" else (args.account,)
+    accounts = {label: {} for label in labels}
+    login_lock = Lock()
 
-    def all_hits():
-        for label in (config if args.account == "both" else (args.account,)):
-            counts = accounts[label] = {}
-            try:
-                with _reader(_account_config(config, label), cutoff) as reader:
+    def account_hits(label):
+        counts = accounts[label]
+        try:
+            with _reader(_account_config(config, label), cutoff) as reader:
+                # The login probe redirects process-wide stdout. Never overlap probes.
+                with login_lock:
                     counts["loginStatus"] = _changes_login_status(config, label)
-                    yield from _search_hits(reader, label, args, since, until, terms, counts)
-                incomplete = (counts["failedChats"] or counts["unreadableContent"]
-                              or (counts["candidateChats"] and not counts["searchedChats"]))
-                counts["status"] = "partial" if incomplete else "success"
-            except (ProductError, WeChatDirectError, StorageError, OSError, sqlite3.Error) as exc:
-                counts.update(status="failed", error=str(exc) if isinstance(exc, ProductError) else type(exc).__name__)
+                yield from _search_hits(reader, label, args, since, until, terms, counts)
+            incomplete = (counts["failedChats"] or counts["unreadableContent"]
+                          or (counts["candidateChats"] and not counts["searchedChats"]))
+            counts["status"] = "partial" if incomplete else "success"
+        except (ProductError, WeChatDirectError, StorageError, OSError, sqlite3.Error) as exc:
+            counts.update(status="failed", error=str(exc) if isinstance(exc, ProductError) else type(exc).__name__)
 
-    # Retain only the requested prefix across both accounts, never a transcript.
-    hits = all_hits()
-    if args.by_chat:
-        hits = _latest_per_chat(hits)
-    results = heapq.nlargest(args.offset + args.limit, hits, key=lambda pair: pair[0])
+    size = args.offset + args.limit
+
+    def prefix(label):
+        return heapq.nlargest(size, account_hits(label), key=lambda pair: pair[0])
+
+    if len(labels) == 1:
+        results = prefix(labels[0])
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        from itertools import islice
+
+        # Readers and their SQLite connections stay in their own threads.
+        # A global top N can only contain hits in each account's top N.
+        # Two slots bound to the same source share a cache lock. Read them in turn.
+        sources = {config[label]["expected_source_identity_sha256"] for label in labels}
+        with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+            pages = list(pool.map(prefix, labels))
+        merged = heapq.merge(*pages, key=lambda pair: pair[0], reverse=True)
+        results = list(islice(merged, min(size, sys.maxsize)))
     total = sum(item.get("matches", 0) for item in accounts.values())
     chats = sum(item.get("matchingChats", 0) for item in accounts.values())
     available = chats if args.by_chat else total

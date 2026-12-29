@@ -293,6 +293,26 @@ helper 新发的语音也可按同一消息精确读回。优先匹配原生服�
 
 本机加密月缓存中的新表情可由 `media-open`、导出或保全直接物化，保留动画并核对同消息的 MD5 与长度。这条补充读取路线需要已安装 helper，且所选账号当前登录；它只读校验实际微信核心与前后账号身份，缓存密钥仅留内存，不注入 DLL、不启动原生服务或会话。普通 `context` 仅报告可物化，不读取微信进程；条件不满足就保留真实缺口，原有标准缓存读取和原生 CDN 规则不变。
 
+### `sticker` 私人表情库
+
+先指定账号和来源，默认空库。可登记本人已保存的收藏文件、文件夹，或指定聊天中自己、别人发来的表情。当前入口不能列出微信收藏面板，也不会自动扫聊天、监控目录或发送消息。
+
+```powershell
+wechat-direct sticker add --account primary --path "<收藏目录>" --note "平常聊天"
+wechat-direct sticker add --account primary --path "<收藏文件.gif>" --tag "收到" --tag "点头"
+wechat-direct sticker add --account primary --locator "<同号聊天表情的 locator>" --note "周三群聊里发来的点头"
+wechat-direct sticker find --account primary --query "点头"
+wechat-direct sticker open --account primary --id "<items 中的 id>" --output "<任务临时目录>/chosen"
+wechat-direct sticker tag --account primary --id "<id>" --tag "收到" --tag "轻松"
+wechat-direct sticker remove --account primary --id "<id>"
+```
+
+- `add` 对目录只读当前层的 GIF、PNG、JPEG 和 WebP 文件。再运行一次可登记新增或替换的文件。聊天来源取同号 `context` 或 `wait-new` 的 `kind=emoji` 定位值，只用本机可读内容，拒绝缩略图。想记住哪天、哪个聊天或谁发来的，把已核实的信息写在该来源的 `--note` 里。
+- 相同字节只算一张，保留多个来源，重复登记会合并标签。目录回执列出前 20 个不同的 `ids` 和前 20 个读取缺口，完整计数看 `distinctItems` 和 `gapCount`。`find` 按标签、备注和文件名查找，空格分词全部匹配。省略 `--query` 可浏览，`--locator` 可从原消息反查。每页默认 20 条，`--limit` 可设 1–80，沿用原条件把 `nextOffset` 传给 `--offset` 续查。`tag` 替换全部标签，省略 `--tag` 清空。
+- `open` 逐一核对来源与登记时的 SHA-256。文件移动、被替换或聊天缓存消失时，只有其他来源仍匹配才能交付。新输出以后缀匹配实际格式，`quality=standard` 表示微信本机缓存提供的正常图。AI 实际打开 `view.path` 再判断用途和语气，动图按上文 `media-open` 的帧表和完整性说明查看。
+- 另有发送授权并核对目标后，才将 `send.account`、`send.path` 交给下文的 `helper`。GIF 用 `send-emoticon`，其他静态图片用 `send-image`。其他多帧格式仅供查看，`send=null`。不要把预览帧表当原件发出去。`open` 只交付文件，用完清理临时原件和预览。
+- 索引随 `accounts.json` 放在同目录，按槽位和来源身份分开，沿用本机 `personal_data_access` 检查。只存本机引用、文件特征、标签和备注，不复制整库。索引和回执含私人信息，仅留本机。`remove` 只移除这张图的索引和全部引用，保留原文件和微信记录。
+
 ### `preserve`：保全一个明确的聊天窗口
 
 ```powershell

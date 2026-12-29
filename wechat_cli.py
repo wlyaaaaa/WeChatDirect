@@ -1,7 +1,7 @@
 """Thin per-call CLI for direct local WeChat reads.
 
-The CLI has no database, daemon, queue, background sync, event model or user
-profile. A caller can search local sessions, read a bounded window of one
+The CLI has no daemon, queue, background sync, event model or user profile.
+A caller can search local sessions, read a bounded window of one
 chat and explicitly materialize its bound media or a preservation bundle.
 """
 
@@ -39,6 +39,7 @@ from typing import Any, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
 import wechat_paced as paced
+import wechat_stickers as stickers
 
 from wechat_source import (
     DirectWeChatReader,
@@ -2431,6 +2432,31 @@ def command_moments(args: argparse.Namespace) -> int:
         return 0
     finally:
         reader.close()
+
+
+def command_sticker(args: argparse.Namespace) -> int:
+    _check_personal_access()
+    config = _resolve_config_path(args.config)
+    account = _account_config(_read_config(config), args.account)
+    identity = account["expected_source_identity_sha256"].removeprefix("sha256:")
+    index = config.with_name(f"stickers-{args.account}-{identity}.sqlite3")
+
+    def read_emoji(locator):
+        with _reader(account, int(time.time())) as reader:
+            if reader.resolve_locator(locator).get("kind") != "emoji":
+                raise ProductError("sticker_requires_emoji_locator")
+            data = reader.open_locator(locator)
+            quality = reader.resolve_locator(locator).get("quality")
+            if quality not in {"original", "standard"}:
+                raise ProductError("sticker_full_media_unavailable")
+            return data, quality
+
+    try:
+        result = stickers.run(args, index, read_emoji, _media_view)
+    except stickers.StickerError as exc:
+        raise ProductError(str(exc), **exc.details) from exc
+    sys.stdout.buffer.write(_canonical_bytes({"status": "success", "account": args.account, **result}))
+    return 0
 
 
 def command_media_open(args: argparse.Namespace) -> int:
@@ -6183,6 +6209,7 @@ def parser() -> argparse.ArgumentParser:
     commitments.add_argument("--local-state-path", required=True)
     commitments.set_defaults(handler=command_identity_commitments)
 
+    stickers.register(commands, command_sticker, ACCOUNT_LABELS)
     alias = commands.add_parser("alias", help="manage local personal names bound to native chats")
     actions = alias.add_subparsers(dest="alias_action", required=True, parser_class=ReceiptArgumentParser)
     for action in ("add", "list", "remove"):

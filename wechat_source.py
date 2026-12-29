@@ -1625,6 +1625,7 @@ class DirectWeChatReader:
 
     # A search uses its own reader. Resolve attachments only on a context read.
     include_media = True
+    include_mentions = False
 
     def __init__(
         self,
@@ -4311,6 +4312,9 @@ class DirectWeChatReader:
             if sender_role == "system"
             else _TYPE_NAMES.get(base_type or -1, "unknown"),
         }
+        if self.include_mentions and session_native_id.casefold().endswith("@chatroom"):
+            from wechat_focus import native_mentions
+            message["atUsers"] = native_mentions(_message_value_text(row["source"])[0])
         if base_type == 34 and content is not None:
             message.update(contentSource="wechat_native_cache", voiceTranscription={
                 "source": "wechat_native_cache", "status": "complete", "nativeStatus": 2,

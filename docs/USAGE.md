@@ -505,6 +505,21 @@ wechat-direct wait-new --account secondary --target "<原生ID>" --since "2026-0
 
 后台安全停止：在另一个命令中创建 `--stop-file` 指定的文件，等待命令将在下一次接收检查时返回 `stopped` 并关闭连接；该文件由调用方维护，复用前先清理。前台可按Ctrl-C。正常结束、到点结束和Ctrl-C都会调用关闭。上游有独立隐藏清理进程，在持有者被单独强杀后尝试卸载，下一次启动也会清理遗留桥接；清理可能失败，不能保证任意强杀后绝无残留，避免强杀整个进程树而同时杀掉清理进程。
 
+### 只提醒和我或指定话题有关的消息
+
+`wait-new` 和只读的 `context` 共用筛选条件。只在指定账号和聊天内找对方发来的消息。下面用虚构的例会举例。
+
+```powershell
+wechat-direct context --account secondary --contact "<群名>" --chat-type group --since 2026-06-01 --watch-me --watch-name "小林" --watch-topic "例会 周三" --watch-topic "会议 改期"
+wechat-direct wait-new --account secondary --contact "<群名>" --chat-type group --since "<上次已读时间>" --watch-me --watch-name "小林" --watch-topic "例会 周三" --watch-topic "会议 改期" --max-minutes 30
+```
+
+- 任选一项即可，多项命中只列一次。群聊和私聊都要明确选 `primary` 或 `secondary`。不与 `--include-self`、`--self-only`、`--contains`、`--around` 合用。不带筛选条件时仍按原方式等待或阅读。
+- `--watch-me` 查群里原生 @ 本人和群聊、私聊中直接引用本人消息的回复。`watch.reasons` 的 `native_at_self` 只认同消息原生 @ 名单里与本账号匹配的身份，`quoted_self` 要能在同一聊天按消息 ID 查回本人发的原话。群里只有 @ 字样、找不到原生名单时，按本群可核实的本人昵称、微信号或原生 ID 匹配到的仅标 `at_text_clue`。看 `atSelf` 区分是、否和无法确认（null），`quoteRole` 为 `unknown` 表示引用归属不明，null 表示没有识别到引用。
+- `--watch-name` 匹配指定称呼的文字片段，标 `name_text`。同名、转述都有可能。AI 按话题给出多组 `--watch-topic`，一组内空格分词须在同条文字中全部出现，组间任选。兼容全半角、忽略英文大小写，标 `topic_clue`。这两项可重复。只比对本条可读文字，语音仅含微信已有转写，不看附件内容。相关性和是否要回由 AI 看原话及前后文判断，命中不会自动发送。
+- `context` 先在扫描页里找命中，再按 `--return-limit` 取最新几条。即使本页为空，只要 `coverage.hasMore` 为真，就保留账号、聊天和全部筛选条件，带上 `--cursor` 续读。另用不带筛选的 `context --around` 看前后文。检查 `watch.gaps` 的发送者不明、引用归属不明和 @ 字样无法核实的数量，以及 `coverage` 的正文缺口。未知发送者不会触发等待。
+- 筛选等待以本机记录为准。首次收到对方事件后等 `--settle-seconds` 再核对，连续闲聊不延长这一轮。本人发言不会触发或取消别人的命中。未命中继续等，重连按原时间补读。到点、断连或登录状态变化时也看 `new` 和 `finalReadError`。`new` 只列命中，带发送者、消息 ID、原文、理由和可读的被引原话。`nextSince` 只推进到最新命中，无命中保持原值，仍按秒排除起点。核对同一秒或迟到记录可用含起点的 `context`，按账号、聊天和消息 ID 去重。
+
 ## 故障与恢复边界
 
 - 完成态档案可以再次运行同一命令做增量刷新，或显式使用 `--full-reconcile` 重核当前本机可见历史。`sync-contact` 在普通增量、完整重核与 `noChange` 返回前都会重新核对 manifest 自身哈希、manifest/state 绑定，以及 `context.md`、`ai-context.md`、`messages.jsonl`、已声明导出媒体与派生 WAV 的哈希、大小或记录数；任一不一致都会精确失败并保留原文件，不会静默覆盖未知内容。

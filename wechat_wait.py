@@ -25,7 +25,7 @@ def wait_login(*, ready, max_minutes=1440, stopped=lambda: False, now=time.time,
     return "timed_out"
 
 def wait_new(*, since, read, event=None, settle_seconds=15, max_minutes=1440,
-             include_self=False, now=time.time, sleep=time.sleep):
+             include_self=False, matching_only=False, now=time.time, sleep=time.sleep):
     if not all(0 < value < float("inf") for value in (settle_seconds, max_minutes)):
         raise ValueError("wait_intervals_must_be_positive_and_finite")
     started = now()
@@ -62,8 +62,19 @@ def wait_new(*, since, read, event=None, settle_seconds=15, max_minutes=1440,
                 # Private-chat self events never arrive, so the record decides whether the owner already answered.
                 try:
                     latest = sorted(read_new(read, since), key=lambda m: m["createTime"])
-                except Exception:
+                except Exception as exc:
+                    if matching_only:
+                        if getattr(exc, "details", {}).get("status") == "locked":
+                            raise
+                        status, extra["error"] = "read_failed", str(exc)
+                        break
                     latest = []
+                if matching_only and not latest:
+                    # Events are hints. Ignore unrelated bursts and allow one
+                    # delayed check in case the last row has not landed yet.
+                    first = last = None
+                    recheck_at = now() + RECHECK_SECONDS
+                    continue
                 if latest:
                     new = latest
                     if not wakes(latest):
@@ -86,10 +97,12 @@ def wait_new(*, since, read, event=None, settle_seconds=15, max_minutes=1440,
                         recheck()
                         recheck_at = now() + RECHECK_SECONDS
                 elif not include_self and e.get("is_self"):
+                    if matching_only:
+                        continue
                     # The event only hints: recheck so an unmatched self echo cannot swallow the other side's message.
                     first = last = None
                     recheck_at = now() + RECHECK_SECONDS
-                else:
+                elif first is None or not matching_only:
                     last = now()
                     if first is None:
                         first = last

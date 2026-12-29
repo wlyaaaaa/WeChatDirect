@@ -1246,6 +1246,7 @@ def _message_receipt(
         result["serverId"] = str(result["serverId"])
     result["senderIdentityVersion"] = SENDER_IDENTITY_VERSION
     message_body = dict(result)
+    message_body.pop("atUsers", None)  # optional display metadata must not change a message's digest
     result["nativeId"] = _message_native_id(message)
     result["messageSha256"] = _sha256(_canonical_bytes(message_body))
     result["sender"] = _sender_receipt(
@@ -1395,6 +1396,8 @@ def _read_context_cursor(value: str | None) -> dict[str, Any] | None:
             expected_fields.add("selfOnly")
         if isinstance(decoded, dict) and decoded.get("chatType") in ("group", "private"):
             expected_fields.add("chatType")
+        if isinstance(decoded, dict) and _is_sha256(decoded.get("watchKey")):
+            expected_fields.add("watchKey")
         if (
             not isinstance(decoded, dict)
             or set(decoded) != expected_fields
@@ -1425,6 +1428,21 @@ def _keyword_matches(scanned, contains):
     return [item for item in scanned if wanted in str(item.get("content") or "").casefold()]
 
 
+def _watch_query(args):
+    names = [_normalize_name(s) for s in vars(args).get("watch_name") or []]
+    topics = [_normalize_name(s) for s in vars(args).get("watch_topic") or []]
+    me = bool(vars(args).get("watch_me"))
+    if not (me or names or topics):
+        return None
+    if args.account not in ACCOUNT_LABELS:
+        raise ProductError("watch_explicit_account_required")
+    if any(getattr(args, key, None) for key in ("include_self", "self_only", "contains", "around")):
+        raise ProductError("watch_selector_conflict")
+    if "" in names or "" in topics:
+        raise ProductError("watch_term_empty")
+    return {"me": me, "names": names, "topics": topics}
+
+
 def _context_result_raw(
     args: argparse.Namespace, *, part_cursor: Mapping[str, Any] | None = None,
     max_return: int = MAX_RETURN_MESSAGES,
@@ -1437,6 +1455,10 @@ def _context_result_raw(
         raise ProductError("lookback_days_invalid")
     cutoff_s = int(time.time())
     cursor = _read_context_cursor(getattr(args, "cursor", None))
+    watch = _watch_query(args)
+    watch_key = _sha256(_canonical_bytes(watch)) if watch else None
+    if cursor and cursor.get("watchKey") != watch_key:
+        raise ProductError("context_cursor_query_mismatch")
     reading = not getattr(args, "_materializing", False)
     until = args.until
     if reading and until and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", until.strip()):
@@ -1493,10 +1515,16 @@ def _context_result_raw(
         chat_type=chat_type,
         allow_partial=True,
         aliases_path=_aliases_path(_resolve_config_path(getattr(args, "config", None))),
+        use_aliases=not getattr(args, "_watch_target", None),
+        prefer_native_id=bool(getattr(args, "_watch_target", None)),
         pages=pages,
     )
     try:
         identity = "sha256:" + reader.account_identity_commitment
+        if watch:
+            if getattr(args, "_watch_target", None) and args._watch_target != contact["nativeId"]:
+                raise ProductError("watch_target_mismatch")
+            reader.include_mentions = True
         contact_binding = _sha256(str(contact["nativeId"]).encode("utf-8"))
         if cursor is not None and (
             cursor["identity"] != identity or cursor["contact"] != contact_binding
@@ -1530,12 +1558,27 @@ def _context_result_raw(
             **fetch_options,
         )
         scanned = list(fetched.get("messages") or [])
+        contacts = pages.directory if pages is not None else None
+        if contacts is None:
+            directory = _contact_directory(
+                reader, str(contact["nativeId"]),
+                known_contacts=pages.known_contacts if pages is not None else None,
+            )
+            contacts = {str(item["nativeId"]): item for item in directory}
+            if pages is not None:
+                pages.directory = contacts
+                pages.known_contacts = None
         sync = fetched.get("sync") or {}
         scan_has_more = bool(sync.get("hasMore"))
         matches = _keyword_matches(scanned, contains)
         match_count = len(matches) if contains else None
         content_gaps = sum(bool(item.get("contentGap")) for item in scanned)
-        if contains and not match_count:
+        if watch:
+            from wechat_focus import match_page
+            hits, watch_gaps = match_page(reader, contact["nativeId"], scanned, contacts, watch, _normalize_name)
+            chosen = hits[-return_limit:]
+            selected, anchor_index = [item for item, _ in chosen], None
+        elif contains and not match_count:
             selected, anchor_index = [], None
         else:
             window = scanned
@@ -1563,6 +1606,10 @@ def _context_result_raw(
         omitted_older = bool(
             selected_keys and scanned_keys and min(selected_keys) > min(scanned_keys)
         )
+        if watch:
+            omitted_older = len(hits) > len(selected)
+            if not omitted_older:
+                next_key = sync.get("nextBeforeKey")
         if reading and around_s is not None and matches and selected_keys:
             omitted_older = any(tuple(item["_pageKey"]) < next_key for item in matches)
             if not omitted_older:
@@ -1582,21 +1629,12 @@ def _context_result_raw(
                         "contains": contains,
                         "around": around_s,
                         "before": list(next_key),
+                        **({"watchKey": watch_key} if watch else {}),
                         **({"chatType": chat_type} if chat_type else {}),
                         **({"selfOnly": True} if self_only else {}),
                     }
                 )
             ).decode("ascii")
-        contacts = pages.directory if pages is not None else None
-        if contacts is None:
-            directory = _contact_directory(
-                reader, str(contact["nativeId"]),
-                known_contacts=pages.known_contacts if pages is not None else None,
-            )
-            contacts = {str(item["nativeId"]): item for item in directory}
-            if pages is not None:
-                pages.directory = contacts
-                pages.known_contacts = None
         quote_targets, gaps = _attach_quote_targets(
             reader,
             session_native_id=str(contact["nativeId"]),
@@ -1733,6 +1771,13 @@ def _context_result_raw(
             "mediaCounts": dict(sorted(media_counts.items())),
             "gaps": gaps,
         }
+        if watch:
+            result["selectionScope"] = "matching_incoming_messages"
+            result["watch"] = {"query": watch, "matchedInScan": len(hits), "gaps": watch_gaps}
+            if has_more or content_gaps or any(watch_gaps.values()):
+                result["status"] = "partial"
+            for message, (_, facts) in zip(messages, chosen):
+                message["watch"] = facts
         result["manifestSha256"] = _sha256(_canonical_bytes(result))
         return result
     finally:
@@ -1821,6 +1866,8 @@ def _bounded_context_result(args: argparse.Namespace) -> dict[str, Any]:
     }
     query["account"] = result["account"]
     query["chat_type"] = getattr(copied, "chat_type", None)
+    if result.get("watch"):
+        query.update(watch_me=copied.watch_me, watch_topic=copied.watch_topic, watch_name=copied.watch_name)
 
     def segment(value, path, descriptors, native):
         if isinstance(value, dict):
@@ -1913,6 +1960,8 @@ def command_message_part(args: argparse.Namespace) -> int:
         }
         if cursor["v"] == 2:
             allowed.add("chat_type")
+            if isinstance(query, dict) and "watch_me" in query:
+                allowed.update(("watch_me", "watch_topic", "watch_name"))
         if (
             not isinstance(query, dict)
             or set(query) != allowed
@@ -5882,8 +5931,28 @@ def _paced_read(args, query, *window) -> list[dict[str, Any]]:
     if args.chat_type:
         argv += ["--chat-type", args.chat_type]
     messages, request = [], parser().parse_args(argv)
+    if _watch_query(args):
+        # The reader already selected the exact inbound hits. Keep their full
+        # text internally and use complete scan pages for the gap counts.
+        request.watch_me, request.watch_name, request.watch_topic = args.watch_me, args.watch_name, args.watch_topic
+        request._watch_target = query
+        request._materializing = True
+        request.scan_limit = request.return_limit = MAX_RETURN_MESSAGES
+        gaps = Counter()
     for result in iter_context_pages(request, max_pages=None if "--since" in window else 1):
+        if result.get("watch"):
+            gaps.update(result["watch"]["gaps"])
+            gaps["unreadableContent"] += result["coverage"]["unreadableContentCount"]
+            targets = {m["serverId"]: m for m in result["quotedMessages"]}
+            for message in result["messages"]:
+                target = targets.get((message.get("quote") or {}).get("platformMessageId"))
+                if target:
+                    message["quotedMessage"] = {key: target[key] for key in (
+                        "nativeId", "sender", "createTime", "content", "type", "contentGap", "contentSource"
+                    ) if key in target}
         messages = result.get("messages", []) + messages
+    if getattr(request, "_watch_target", None):
+        args._watch_gaps = dict(gaps)
     return messages
 
 
@@ -5892,6 +5961,9 @@ def _paced_brief(message, now=None) -> dict[str, Any]:
              "type": message.get("type"), "content": message.get("content")}
     if message.get("contentSource"):
         brief["contentSource"] = message["contentSource"]
+    if "watch" in message:
+        brief.update({key: message[key] for key in ("nativeId", "shardLocalIdentity", "sender", "quote", "quotedMessage",
+                                                    "quoteGap", "contentGap", "watch") if key in message})
     # Everything media-open needs, so a woken reader goes straight to the media.
     media = [{key: item[key] for key in ("kind", "locator", "openable", "materializable") if key in item}
              for item in message.get("media_manifest") or [] if item.get("locator")]
@@ -6136,18 +6208,30 @@ def _wait_on_session(args, session, target, since, read, info, keep_event=lambda
         if remaining <= 0:
             return {"status": "timed_out", "since": since, "new": []}
         return wechat_wait.wait_new(since=since, read=read, event=event, settle_seconds=args.settle_seconds,
-                                    max_minutes=remaining / 60, include_self=args.include_self)
+                                    max_minutes=remaining / 60, include_self=args.include_self,
+                                    matching_only=bool(_watch_query(args)))
     finally:
         presence.close()
 
 
-def _finish_wait(result, read):
+def _finish_wait(result, read, *, matching_only=False):
     """After the connection closes: recheck access, then read what the wait ended on."""
     import wechat_wait
 
     _check_personal_access()
     since = result.get("since", 0)
-    if result["status"] in {"new_messages", "timed_out", "login_restored"}:
+    if matching_only and result["status"] in {"new_messages", "timed_out", "login_restored", "connection_lost", "login_required"}:
+        try:
+            result["new"] = wechat_wait.read_new(read, since)
+            if result["status"] == "new_messages" and not result["new"]:
+                result.update(status="read_failed", finalReadError="watch_match_no_longer_visible")
+        except Exception as exc:
+            if getattr(exc, "details", {}).get("status") == "locked":
+                raise
+            result["finalReadError"] = str(exc)
+            if result["status"] in {"new_messages", "timed_out"}:
+                result["status"] = "read_failed"
+    elif result["status"] in {"new_messages", "timed_out", "login_restored"}:
         result["new"] = wechat_wait.read_new(read, since)
     elif result["status"] in {"connection_lost", "login_required"}:
         # The local record does not need the login, and the caller still needs what arrived.
@@ -6172,10 +6256,14 @@ def _wait_report(result, since, info, started):
 def command_wait_new(args):
     import wechat_helper as helper
     import wechat_wait
+    watch = _watch_query(args)
     started, since = time.time(), _parse_time(args.since, default=0)
     info, session, result = {"pushAvailable": False}, None, {}
     def read():
-        return [m for m in _paced_read(args, target, "--since", _paced_moment(since)) if m["createTime"] > since]
+        if watch and since >= int(time.time()):
+            return []
+        start = since + 1 if watch else since
+        return [m for m in _paced_read(args, target, "--since", _paced_moment(start)) if m["createTime"] > since]
     try:
         if not all(0 < value < float("inf") for value in (args.settle_seconds, args.max_minutes)):
             raise ProductError("wait_intervals_must_be_positive_and_finite")
@@ -6209,7 +6297,10 @@ def command_wait_new(args):
                     result = {"status": login, "since": since, "new": []}
             finally:
                 info["cleanup"] = session.close()
-        result = _finish_wait(result, read)
+        result = _finish_wait(result, read, matching_only=bool(watch))
+        if watch and result["status"] != "locked":
+            info.update(account=args.account, target=target,
+                        watch={"query": watch, "gaps": getattr(args, "_watch_gaps", None)})
     except (Exception, KeyboardInterrupt) as exc:
         details = getattr(exc, "details", {})
         failed = "login_required" if details.get("requiredAction") == helper.OWNER_RELOGIN else (
@@ -6225,6 +6316,12 @@ def _add_wait_arguments(command):
     command.add_argument("--max-minutes", type=float, default=1440)
     command.add_argument("--include-self", action="store_true")
     command.add_argument("--stop-file", type=Path, help="exit cleanly when this file exists")
+
+
+def _add_watch_arguments(command):
+    command.add_argument("--watch-me", action="store_true", help="check native @ or quotes of me and marked @ text clues")
+    command.add_argument("--watch-name", action="append", help="match a name in the incoming text (repeatable)")
+    command.add_argument("--watch-topic", action="append", help="all words in one message, repeat for alternatives")
 
 
 def _add_helper_commands(commands):
@@ -6352,6 +6449,7 @@ def parser() -> argparse.ArgumentParser:
     wait.add_argument("--chat-type", choices=("group", "private"))
     wait.add_argument("--since", required=True)
     _add_wait_arguments(wait)
+    _add_watch_arguments(wait)
     wait.add_argument("--wait-login", action="store_true", help="if the account is logged out, hold without connecting and return login_restored once it is back")
     wait.set_defaults(handler=command_wait_new, helper_config=None)
     commitments = commands.add_parser(
@@ -6379,6 +6477,7 @@ def parser() -> argparse.ArgumentParser:
 
     context = commands.add_parser("context", help="read one bounded chat context")
     _add_context_arguments(context, reading=True)
+    _add_watch_arguments(context)
     context.add_argument("--timings", action="store_true",
                          help="write read stage timings and cache counts as JSON to stderr")
     context.set_defaults(handler=command_context)
@@ -6629,6 +6728,9 @@ def _failure_details(exc: Exception) -> dict[str, Any]:
         "time_value_invalid",
         "time_window_reversed",
         "search_keyword_empty",
+        "watch_explicit_account_required",
+        "watch_selector_conflict",
+        "watch_term_empty",
         "search_page_invalid",
         "search_fixed_until_required",
         "scan_limit_invalid",

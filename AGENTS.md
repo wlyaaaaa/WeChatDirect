@@ -5,7 +5,7 @@
 | 做什么 | 先读哪份 |
 | --- | --- |
 | 查产品范围和日常入口 | `README.md` |
-| 读消息、看媒体或办按次实时动作 | `docs/USAGE.md` |
+| 读消息、看媒体或办按次实时动作 | `docs/USAGE.md`（按场景分册在 `docs/usage/`） |
 | 补旧附件、核对档案缺口或恢复中断 | `docs/RECOVERY.md` |
 
 - 聊天阅读包含主副号跨群和私聊的按次文字检索（`search`）和点名对象的有界阅读（`context`）。其余入口包括一个对象的首次及增量档案、AI 小上下文、正文和媒体同消息语境、当前朋友圈缓存读取或快照、明确点名时的按次保全。不要扩成全账号同步、常驻服务、画像、知识库或事件图。
@@ -20,7 +20,7 @@
 - 阅读包和保全包的 `packageCreated=true` 只代表包已形成；`status=partial`、`delivery`、`coverage.hasMore` 和媒体缺口仍须单独解释。HTML 仅供人工查看，不是 AI 输入要求。
 - 完成态档案增量前先验已有清单和文件；损坏保持原样。全量重核只针对点名对象，旧来源消失的记录保留但不冒充重新证明。定点修复不重扫历史、不推进游标。
 - 事务和硬中断恢复按 `docs/RECOVERY.md` 执行；`verify-export` 只读，不能当成回微信的导入或缺失媒体修复。未知旧锁、未知半成品和被占用目录不自动删除。
-- 配置、账号、聊天、媒体和真实导出不提交公开仓库。测试使用隔离配置及合成数据；主 CLI 需 Windows Python 3.14，语音解码是独立 Python 3.11 路线。用户命令见 `docs/USAGE.md`。
+- 配置、账号、聊天、媒体和真实导出不提交公开仓库。测试使用隔离配置及合成数据；主 CLI 需 Windows Python 3.14，语音解码是独立 Python 3.11 路线。主 CLI 入口为 `wechat_cli.py`（门面、配置、解析与分发），按职责拆分为 `wechat_cli_read.py`、`wechat_cli_verify.py`、`wechat_cli_archive.py` 与 `wechat_cli_helper.py`；对外与兼容调用保持 `wechat_cli` 统一入口。用户命令见 `docs/USAGE.md` 及 `docs/usage/` 分册。
 - 可选 `helper` 原生动作沿独立懒加载适配层，只在明确调用时启动 `NativeTextService`；不运行上游 main/web、PluginManager、LLM 或定时任务。原有六类读取合同与源库只读保持。
 - 写动作明确账号槽位，每次动作前以原生登录 ID 核对 `expected_moments_author_sha256`；不拿含存储后缀的来源承诺替代。事件仅转交显式目标范围，会话内至多缓存 200 条并报告溢出，同一任务的 stdio 会话 EOF/close 必须 stop；不新增全局常驻服务、端口、命令队列或自动好友通过。
 - 发给真人的文字走 `helper send-paced`：默认只打印计划，加 `--send` 才发；时序和停发规则只在 `wechat_paced.py`，用法见 `docs/USAGE.md`。

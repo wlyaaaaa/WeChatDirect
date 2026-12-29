@@ -44,11 +44,11 @@ def message_text(message, group):
         header, _, body = text.partition("\n")
         header = header.removesuffix("\r")
         sender = message.get("senderUsername")
-        # An incoming group row can have a proven direction but no Name2Id entry.
+        # A group row can lack both a Name2Id entry and a proven direction.
         # Keep ordinary headings and the untouched receipt, ignoring only a native envelope.
         if sender and header == sender + ":":
             return body
-        if not sender and message.get("senderRole") == "other" and re.fullmatch(r"wxid_[A-Za-z0-9_-]+:", header):
+        if not sender and message.get("senderRole") in ("other", "unknown") and re.fullmatch(r"wxid_[A-Za-z0-9_-]+:", header):
             return body
     return text
 

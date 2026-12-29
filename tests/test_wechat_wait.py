@@ -25,6 +25,9 @@ class WaitTests(unittest.TestCase):
         hits, gaps = matches("例会", quote={"platformMessageId": "99"})
         self.assertEqual((hits[0][1]["quoteRole"], gaps["unknownQuote"]), ("unknown", 1))
         self.assertFalse(matches("wxid_hello:\n收到")[0])
+        unknown = {"senderRole": "unknown", "type": "text", "content": "wxid_hello:\n收到"}
+        self.assertEqual(cli._search_text(unknown, True), "收到")
+        self.assertEqual(cli._search_text(unknown, False), unknown["content"])
         for body in ("hello:\n收到", "说明：wxid_hello:\n收到", "wxid_hello:\nhello"):
             self.assertEqual(matches(body)[0][0][0]["content"], body)
 

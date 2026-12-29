@@ -165,6 +165,21 @@ wechat-direct commitment-timeline --account primary --contact "<群名>" --chat-
 - `linked_media` 保留同消息媒体引用。除直接命中和引用链内的媒体外，前后 10 分钟的语音、图片、文件按时间邻近列出（`basis=nearby`，`relatedTo` 指向最近线索）。已有微信语音转写随 `content` 和 `voiceTranscription` 返回，尚未逐字核听。图片和文件的内容仍要实际查看。
 - `gaps` 列出扫描段内的正文、引用、转写、媒体和时间范围缺口。没有命中时首尾均为 `null`，只代表本次扫描结果。`coverage.hasMore=true` 表示窗口内还有更早消息，可调大 `--limit`、缩小时间窗或按 `continuation` 用 `context` 续读。窗口外的引用目标只提示缺口。
 
+### `reply-context` 核对群里要接哪句话
+
+在 `context` 或 `search` 找到一句话，取同一条结果的账号、聊天原生 ID 和 `nativeId.kind=server` 时的 `nativeId.value`。以下编号和文案均为示例。
+
+```powershell
+wechat-direct reply-context --account primary --target "123456@chatroom" --server-id 7654321
+wechat-direct reply-context --account primary --target "123456@chatroom" --server-id 7654321 --limit 60 --text "周三下午我能到"
+```
+
+只读该账号在本机的这一个聊天。私聊同样传聊天原生 ID，文件传输助手用 `--target filehelper`。账号必须明确，聊天不匹配称呼，消息只认服务器编号。缺原话时会报错，不拿同秒、同名、同内容或本地编号相同的消息顶替。
+
+- `anchor` 是选中的原话，`sender` 标明实际发言人。`evidence.atSelf` 表示原生 @ 是否点到本人，缺证据时为 null。`quoteRole` 表示原话直接引用了谁，`self` 表示本人，`unknown` 表示归属不明，null 表示没有引用。`quotedMessages` 从最近的一层开始，按同聊天的原生引用向前追最多 8 层，可以超出附近时间窗。
+- `--limit` 默认扫描 30 条，可选 1–80，取原话前后各一天内最接近的本机消息。`messages` 按时间排列，省去已单列的原话和上游引用。`relation=direct_reply` 直接引用原话，`follow_up` 沿本页引用链继续回复，`nearby` 只供看前后文。没有引用时由 AI 结合内容判断。看 `coverage.nearbyHasMore` 和 `gaps` 核对范围和缺口，附件仍需实际打开。
+- `mentionPreview` 只给群里原话发送者的 @ 预览，不会 @ 他引用的人。身份不明、本人消息或私聊等不能预览时看 `mentionUnavailable`。当前原生助手不支持发送微信引用气泡，群 @ 接口也未经实群验收。此命令不连接原生助手、不接受 `--send`，即使带 `--text` 也只预览，`sent=false`。
+
 ### 称呼表
 
 微信备注、昵称或群名里找不到本人常用的称呼时，AI 先跟本人确认对应的私聊或群，再用 `alias add` 记下来；以后直接用这个称呼。登记时的 `--contact` 可以填完整名称或原生 ID，仍有歧义时会返回 `needs_choice`，找不到时返回 `contact_not_found`，由 AI 用确认后的原生 ID 重试。登记目标时不会用旧称呼去解析新称呼。

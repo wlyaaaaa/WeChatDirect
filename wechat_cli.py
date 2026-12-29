@@ -2109,6 +2109,138 @@ def command_commitment_timeline(args: argparse.Namespace) -> int:
     return 0
 
 
+def _reply_ancestors(reader, chat, anchor, by_server, gaps):
+    """Follow only native references in this chat, including outside the nearby page."""
+    chain = []
+    seen = {str(anchor["serverId"])}
+    current = anchor
+    while target := (current.get("quote") or {}).get("platformMessageId"):
+        target = str(target)
+        if current.get("quoteGap"):
+            break
+        problem = {"message": _message_native_id(current), "targetServerId": target}
+        if target in seen or len(chain) == 8:
+            gaps.append({**problem, "kind": "quote_cycle" if target in seen else "quote_depth_limit"})
+            break
+        if target not in by_server:
+            try:
+                by_server[target] = reader.fetch_message_by_server_id(chat, target, exact_media_lookup=True)
+            except WeChatDirectError as exc:
+                by_server[target] = None
+                gaps.append({**problem, "kind": "quote_target_unavailable", "reason": type(exc).__name__})
+                break
+        current = by_server[target]
+        if current is None:
+            gaps.append({**problem, "kind": "quote_target_missing"})
+            break
+        seen.add(target)
+        chain.append(current)
+    return chain
+
+
+def _mention_preview(chat, anchor, text):
+    import wechat_helper as helper
+
+    if not chat.endswith("@chatroom"):
+        return None, "not_a_group"
+    member = anchor.get("senderUsername")
+    if anchor.get("senderRole") != "other" or not member:
+        return None, "no_verified_other_sender"
+    try:
+        helper._target(chat)
+        helper._members([member])
+        if text is not None:
+            helper._text(text)
+    except helper.HelperError as exc:
+        return None, str(exc)
+    return {"target": chat, "member": member, "text": text,
+            "capability": helper.CAPABILITIES["send-at-text"]}, None
+
+
+def _reply_context(reader, args, cutoff):
+    from wechat_focus import evidence
+
+    reader.include_mentions = True
+    chat = args.target
+    contacts = {c["nativeId"]: c for c in _contact_directory(reader, chat)}
+    if chat not in contacts:
+        raise ProductError("reply_native_chat_not_found")
+    anchor = reader.fetch_message_by_server_id(chat, args.server_id, exact_media_lookup=True)
+    if anchor is None:
+        raise ProductError("reply_message_not_found")
+    gaps, page = [], {}
+    stamp = anchor.get("createTime")
+    if stamp is not None:
+        try:
+            page = reader.fetch_messages(
+                chat, since_s=max(0, stamp - 86400), end_s=min(cutoff, stamp + 86400),
+                around_s=stamp, limit=args.limit, exact_media_lookup=True, allow_unindexed_time_fallback=True,
+            )
+        except WeChatDirectError as exc:
+            gaps.append({"kind": "nearby_unavailable", "reason": type(exc).__name__})
+    else:
+        gaps.append({"kind": "anchor_time_unknown"})
+    rows = page.get("messages", [])
+    by_server = {str(m["serverId"]): m for m in rows if m.get("serverId") not in (None, 0, "0")}
+    by_server[args.server_id] = anchor
+    ancestors = _reply_ancestors(reader, chat, anchor, by_server, gaps)
+    excluded = {args.server_id, *(str(m["serverId"]) for m in ancestors)}
+
+    def receipt(message):
+        item = _message_receipt(message, contacts=contacts, selected_contact=contacts[chat], account=args.account)
+        item["time"] = _paced_moment(item["createTime"]) if item.get("createTime") is not None else None
+        for key in ("quoteGap", "contentGap", "senderGap", "directionGap"):
+            if item.get(key):
+                gaps.append({"kind": item[key], "message": item["nativeId"]})
+        for medium in item.get("media_manifest") or []:
+            if not medium.get("openable"):
+                gaps.append({"kind": "media_not_opened", "message": item["nativeId"], "mediaKind": medium.get("kind")})
+        return item
+
+    # Traverse the page by ID, not by timestamp. Concurrent replies can share a second.
+    def relation(message):
+        seen = set()
+        while message and not message.get("quoteGap"):
+            target = (message.get("quote") or {}).get("platformMessageId")
+            if not target or str(target) in seen:
+                break
+            if str(target) == args.server_id:
+                return "follow_up" if seen else "direct_reply"
+            seen.add(str(target))
+            message = by_server.get(str(target))
+        return "nearby"
+
+    nearby = [{**receipt(m), "relation": relation(m)} for m in rows if str(m.get("serverId")) not in excluded]
+    preview, reason = _mention_preview(chat, anchor, args.text)
+    result = {
+        "account": args.account, "contact": _safe_contact(contacts[chat], args.account),
+        "anchor": receipt(anchor), "evidence": evidence(reader, chat, anchor, by_server),
+        "quotedMessages": [receipt(m) for m in ancestors], "messages": nearby,
+        "coverage": {"scannedMessages": len(rows), "nearbyHasMore": page.get("sync", {}).get("hasMore"),
+                     "sourceSnapshotCutoffS": cutoff, "radiusSeconds": 86400},
+        "mentionPreview": preview, "mentionUnavailable": reason,
+        "nativeQuoteSupported": False, "sent": False, "gaps": gaps,
+    }
+    result["status"] = "partial" if gaps or (args.text is not None and reason) else "success"
+    return result
+
+
+def command_reply_context(args: argparse.Namespace) -> int:
+    if not re.fullmatch(r"-?[1-9][0-9]*", args.server_id):
+        raise ProductError("reply_server_id_required")
+    if not 1 <= args.limit <= MAX_RETURN_MESSAGES:
+        raise ProductError("return_limit_invalid")
+    _check_personal_access()
+    config = _read_config(_resolve_config_path(args.config))
+    cutoff = int(time.time())
+    reader = _reader(_account_config(config, args.account), cutoff)
+    try:
+        sys.stdout.buffer.write(_canonical_bytes(_reply_context(reader, args, cutoff)))
+    finally:
+        reader.close()
+    return 0
+
+
 def _finalize_package_delivery(context: dict[str, Any]) -> None:
     """Separate successful package creation from missing selected content.
 
@@ -6250,6 +6382,15 @@ def parser() -> argparse.ArgumentParser:
                           help="most recent messages to scan in the window, 1-500 (default: 120)")
     timeline.add_argument("--keyword", help="anchor on this text, retaining quoted replies and follow-up clues")
     timeline.set_defaults(handler=command_commitment_timeline, lookback_days=7, around=None, contains=None)
+
+    reply = commands.add_parser("reply-context", help="inspect an exact local message, its replies and a mention preview")
+    _add_config_argument(reply)
+    reply.add_argument("--account", choices=ACCOUNT_LABELS, required=True)
+    reply.add_argument("--target", required=True, help="native chat ID, no alias or name matching")
+    reply.add_argument("--server-id", required=True, help="native server message ID in this chat")
+    reply.add_argument("--limit", type=int, default=30, help="nearby messages to scan, 1-80 (default: 30)")
+    reply.add_argument("--text", help="optional @ preview for the original group sender, never sent")
+    reply.set_defaults(handler=command_reply_context)
 
     changes = commands.add_parser(
         "changes",

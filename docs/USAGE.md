@@ -64,7 +64,7 @@ py -3.11 -m pip install pilk
 
 导出根的优先级从高到低为：命令的显式 `--output`（该命令支持时） > `WECHAT_DIRECT_EXPORT_ROOT` > `.wechatdirect.local.json` 中的 `export_root` > `%LOCALAPPDATA%\WeChatDirect\exports`。
 
-`.wechatdirect.local.json` 允许 `config`、`export_root`，以及可选的 `aliases`（称呼表路径）、`plaintextCacheRoot`（见下文明文快照缓存）和 `helper_config`（原生 helper 本机配置）五个路径键。可复制 `local-settings.example.json` 后填入本机值；该文件只应留在本机，不要提交或分享。
+`.wechatdirect.local.json` 允许 `config`、`export_root`，以及可选的 `aliases`（称呼表路径）、`plaintextCacheRoot`（见下文明文快照缓存）、`helper_config`（原生 helper 本机配置）和 `personal_data_access`（本机访问检查模块的绝对路径）。可复制 `local-settings.example.json` 后填入本机值。该文件只应留在本机，不要提交或分享。
 
 `accounts.example.json` 只展示结构和占位符。真实配置至少填写一个槽位；键名只允许 `primary`、`secondary`，两者均可配置。`auto` 和 `changes --account both` 只检查已配置槽位，显式点名缺失槽位返回 `wechat_account_not_configured`，不会转到另一账号。每个已配置槽位须填写：
 
@@ -111,14 +111,16 @@ wechat-direct search --account primary --chat-type private --keyword "会议" --
 wechat-direct context --account <命中的账号> --contact "<命中的 contact>" --around "<命中的 time>" --return-limit 15
 ```
 
-- 默认查已配置的主副号（`both`），可限定 `primary` 或 `secondary`。默认一起查群聊和私聊，含隐藏会话。限定类型用 `--chat-type group` 或 `--chat-type private`。公众号会话不在其中。`--self-only` 保留本人和归属待定的消息。
+- 默认查已配置的主副号（`both`），可限定 `primary` 或 `secondary`。两个账号来源不同时并行读取，合并排序后再分页。默认一起查群聊和私聊，含隐藏会话。限定类型用 `--chat-type group` 或 `--chat-type private`。公众号会话不在其中。`--self-only` 保留本人和归属待定的消息。
 - 默认从查询截止时间向前查 7 天。`--since` 和 `--until` 含两端，未写时区按北京时间，截止只写日期时含当天，最晚查到调用时。按次读本机当前会话表中最近活动不早于起点或活动时间不明的聊天，分批读完时间窗。不会建立常驻索引、发消息或下载附件。
 - 同一个 `--keyword` 内用空格隔开的词须在同一条消息出现，顺序不限。重复给出 `--keyword` 表示任一组命中即可。忽略英文大小写、兼容全半角，同一条只计一次。只记得大意时由 AI 拆词、换说法。分散在几条里的话可先搜一个特征词，再读前后文。
 - 默认从新到旧返回 20 条，`--limit` 可选 1–80。`--by-chat` 每个聊天列最新一条和该聊天的命中数 `chatMatches`。总数见 `totalMatches` 和 `matchingChats`。同名聊天、同一群在两个号的记录分开。继续读时沿用原条件和返回的 `since`、`until`，把 `nextOffset` 传给 `--offset`，为 null 时读完。每次重新查询，期间补入或撤回的旧消息会影响排序。
-- `hits` 含账号、聊天、发送者、北京时间、消息定位和原文片段。用同一项的 `account`、`contact`、`time` 交给 `context`，核对 `nativeId`，需要时追看引用和媒体。查约定后续变化还可使用 `commitment-timeline`。
+- `hits` 含账号、聊天、发送者、北京时间、消息定位和原文片段。用同一项的 `account`、`contact`、`time` 交给 `context`，核对 `nativeId`。有服务器编号时可直接用 `reply-context` 追引用，把 `contact` 传给 `--target`，把 `nativeId.value` 传给 `--server-id`。查约定后续变化还可使用 `commitment-timeline`。
 - 只匹配可读文字，包括微信已缓存的语音转写，转写未经逐字核听。图片文字、未转写的语音和附件内部不参与检索。按账号查看 `loginStatus`、候选聊天的最近活动时间 `latestSessionTime`、本机缺消息表的会话数 `noLocalHistory`、无文字条数 `withoutText`、正文解析缺口 `unreadableContent` 和读取失败 `failedChats`。部分失败保留其余结果。未命中仅说明所查本机可读文字里没找到，不能推断手机、已移除的会话或未同步记录也没有。
 
 ### `context`：读取一段聊天上下文
+
+只看指定账号和聊天里 @ 我、引用我、提到称呼或话题的消息，见[按次筛选](#只提醒和我或指定话题有关的消息)。同一套条件也能用于 `wait-new`。
 
 ```powershell
 wechat-direct context --account primary --contact "<contact-or-group>" --lookback-days 7

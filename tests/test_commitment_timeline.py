@@ -11,13 +11,13 @@ from test_context_paging import SyntheticReader, _message_row
 import test_wechat_source
 
 
-def row(number, text="", *, kind=1, reply=None, sent=False, stamp=None, packed=b"", server=None):
+def row(number, text="", *, kind=1, reply=None, sent=False, stamp=..., packed=b"", server=None):
     if reply is not None:
         kind = 49
         text = (f"<msg><appmsg><title>{text}</title><type>57</type>"
                 f"<refermsg><svrid>{reply}</svrid></refermsg></appmsg></msg>")
     values = list(_message_row(local_id=number, server_id=number if server is None else server,
-                               create_time=number if stamp is None else stamp, sort_seq=number,
+                               create_time=number if stamp is ... else stamp, sort_seq=number,
                                content=text, status=2 if sent else 4))
     values[1], values[7] = kind, packed
     return tuple(values)
@@ -28,7 +28,7 @@ class CommitmentTimelineTests(unittest.TestCase):
         source = SyntheticReader([rows])
         self.addCleanup(source.close)
         source.shards[0][1].execute("PRAGMA query_only=ON")
-        source.contacts[0]["lastTimestamp"] = max(r[4] for r in rows)
+        source.contacts[0]["lastTimestamp"] = max((r[4] for r in rows if r[4] is not None), default=None)
         reader = source.reader
         # Use native projection, including refermsg, packed voice text and the file subtype.
         del reader._message_from_row
@@ -144,6 +144,42 @@ class CommitmentTimelineTests(unittest.TestCase):
         self.assertEqual(result["initial"]["nativeId"], {"kind": "local", "value": "1"})
         self.assertEqual(result["changes"], [])
         self.assertEqual(result["gaps"][0]["kind"], "quote_target_missing")
+
+    def test_untimed_quote_target_is_a_gap_and_later_replies_are_kept(self):
+        rows = [row(1, "约在东门", stamp=None), row(2, "改到三点", reply=1),
+                row(3, "那就南门吧", reply=2)]
+        result = self.read(rows, "--keyword", "三点")
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["gaps"], [{"kind": "quote_target_time_unknown",
+                                          "message": {"kind": "server", "value": "2"}, "targetServerId": "1"}])
+        self.assertEqual(result["initial"]["quote"]["platformMessageId"], "1")
+        self.assertEqual(result["initial"]["content"], "改到三点")
+        self.assertEqual(result["latest"]["content"], "那就南门吧")
+        self.assertEqual(result["latest"]["basis"], "quote")
+
+    def test_repeated_quotes_look_up_each_target_once_per_page_and_keep_every_gap(self):
+        reader = wechat_cli.DirectWeChatReader
+        lookup = reader.fetch_message_by_server_id
+        for size in (120, 500):
+            replies = [row(i, "改到三点", reply=1) for i in range(2, size + 2)]
+            for targets, effect, gap in (
+                ([row(1, "原约定")], lookup, {"kind": "quote_outside_window", "targetServerId": "1"}),
+                ([], lookup, {"kind": "quote_target_missing", "targetServerId": "1"}),
+                ([], wechat_cli.WeChatDirectError("synthetic"),
+                 {"kind": "quote_target_unavailable", "reason": "WeChatDirectError"}),
+            ):
+                with self.subTest(size=size, kind=gap["kind"]), patch.object(
+                    reader, "fetch_message_by_server_id", autospec=True, side_effect=effect
+                ) as fetch:
+                    result = self.read(targets + replies, "--limit", str(size), since="1970-01-01T08:00:02")
+                    self.assertEqual(fetch.call_count, 1)
+                    events = [result["initial"], *result["changes"]]
+                    ids = [str(i) for i in range(2, size + 2)]
+                    self.assertEqual([m["serverId"] for m in events], ids)
+                    self.assertEqual([m["quote"]["platformMessageId"] for m in events], ["1"] * size)
+                    self.assertEqual(result["gaps"], [
+                        {**gap, "message": {"kind": "server", "value": i}} for i in ids
+                    ])
 
     def test_empty_keyword_and_over_limit_fail_before_any_read(self):
         for command, flag, value, reason in (

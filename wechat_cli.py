@@ -1138,6 +1138,7 @@ def _attach_quote_targets(
         if item.get("serverId") not in (None, 0, "0")
     }
     targets: dict[str, dict[str, Any]] = {}
+    target_gaps: dict[str, dict[str, str]] = {}
     gaps: list[dict[str, Any]] = []
     for message in selected:
         identity = _message_native_id(message)
@@ -1153,8 +1154,10 @@ def _attach_quote_targets(
         if not isinstance(quote, Mapping) or not quote.get("platformMessageId"):
             continue
         target_id = str(quote["platformMessageId"])
+        if target_id in targets:
+            continue
         target = by_server.get(target_id)
-        if target is None:
+        if target is None and target_id not in target_gaps:
             try:
                 target = reader.fetch_message_by_server_id(
                     session_native_id,
@@ -1162,22 +1165,18 @@ def _attach_quote_targets(
                     exact_media_lookup=True,
                 )
             except WeChatDirectError as exc:
-                gaps.append(
-                    {
-                        "kind": "quote_target_unavailable",
-                        "message": identity,
-                        "reason": type(exc).__name__,
-                    }
-                )
-                continue
-        if target is None:
-            gaps.append(
-                {
-                    "kind": "quote_target_missing",
-                    "message": identity,
-                    "targetServerId": target_id,
+                target_gaps[target_id] = {
+                    "kind": "quote_target_unavailable",
+                    "reason": type(exc).__name__,
                 }
-            )
+            else:
+                if target is None:
+                    target_gaps[target_id] = {
+                        "kind": "quote_target_missing",
+                        "targetServerId": target_id,
+                    }
+        if target is None:
+            gaps.append({**target_gaps[target_id], "message": identity})
             continue
         targets[target_id] = _message_receipt(
             target,
@@ -1853,10 +1852,14 @@ def _timeline_selection(context, keyword, gaps):
             links[i].append(servers[target])
             links[servers[target]].append(i)
         elif target in targets:
-            stamp = targets[target]["createTime"]
-            outside = not window["sinceS"] <= stamp <= window["untilS"]
-            gaps.append({"kind": "quote_outside_window" if outside else "quote_outside_limit",
-                         "message": m["nativeId"], "targetServerId": target})
+            stamp = targets[target].get("createTime")
+            if stamp is None:
+                kind = "quote_target_time_unknown"
+            elif window["sinceS"] <= stamp <= window["untilS"]:
+                kind = "quote_outside_limit"
+            else:
+                kind = "quote_outside_window"
+            gaps.append({"kind": kind, "message": m["nativeId"], "targetServerId": target})
         if m.get("isSystem"):
             continue
         clues[i] = next((label for label, pattern in _TIMELINE_CLUES if re.search(pattern, text, re.I)), None)

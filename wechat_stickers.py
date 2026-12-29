@@ -10,6 +10,8 @@ import unicodedata
 
 EXTENSIONS = {"GIF": ".gif", "PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}
 FILE_SUFFIXES = {*EXTENSIONS.values(), ".jpeg"}
+# Reserved by wechat_cli._media_view for its two derived views.
+PREVIEW_SUFFIXES = (".frames.png", ".still.png")
 
 
 class StickerError(Exception):
@@ -91,26 +93,32 @@ def _index(db, args, source, data, quality):
 
 def _add(db, args, read_emoji):
     ids, gaps = [], []
+    skipped = 0
     if args.locator is not None:
         data, quality = read_emoji(args.locator)
         ids.append(_index(db, args, args.locator, data, quality))
     else:
         path = Path(args.path).resolve(strict=True)
         if not path.is_dir():
+            if path.name.casefold().endswith(PREVIEW_SUFFIXES):
+                raise StickerError("sticker_preview_not_original")
             ids.append(_index(db, args, str(path), path.read_bytes(), "original"))
         else:
             for file in sorted(path.iterdir()):
                 if file.suffix.lower() not in FILE_SUFFIXES or file.is_symlink() or not file.is_file():
+                    continue
+                if file.name.casefold().endswith(PREVIEW_SUFFIXES):
+                    skipped += 1
                     continue
                 try:
                     ids.append(_index(db, args, str(file), file.read_bytes(), "original"))
                 except (OSError, StickerError) as exc:
                     gaps.append({"path": str(file), "error": str(exc) if isinstance(exc, StickerError) else type(exc).__name__})
             if not ids:
-                raise StickerError("sticker_no_readable_files", gapCount=len(gaps), gaps=gaps[:20])
+                raise StickerError("sticker_no_readable_files", skippedPreviews=skipped, gapCount=len(gaps), gaps=gaps[:20])
     db.execute("DELETE FROM items WHERE id NOT IN (SELECT id FROM sources)")
     unique = list(dict.fromkeys(ids))
-    return {"status": "partial" if gaps else "success", "indexedSources": len(ids),
+    return {"status": "partial" if gaps else "success", "indexedSources": len(ids), "skippedPreviews": skipped,
             "distinctItems": len(unique), "ids": unique[:20], "gapCount": len(gaps), "gaps": gaps[:20]}
 
 
@@ -152,7 +160,7 @@ def _open(db, args, fmt, frames, read_emoji, media_view):
                 data, quality = Path(source["path"]).read_bytes(), "original"
             else:
                 data, quality = read_emoji(source["locator"])
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             gaps.append(type(exc).__name__)
             continue
         if hashlib.sha256(data).hexdigest() != args.id:

@@ -3589,7 +3589,9 @@ class DirectWeChatReader:
                     data, aes_key=image_aes, xor_key=image_xor
                 ),
             )
-            if result is not None:
+            # Descriptions stay cheap. On open, a local thumbnail is a fallback
+            # while the same message's monthly cache may still hold the animation.
+            if result is not None and (not materialize or result.quality != "thumbnail"):
                 return result
             declared = attributes.get("len")
             cache_error = None
@@ -3599,14 +3601,17 @@ class DirectWeChatReader:
 
                 if emoji_cache_paths(self._storage.parent, attributes["md5"]):
                     try:
-                        result = open_cached_emoji_media(
+                        cached = open_cached_emoji_media(
                             account_root=self._storage.parent, emoji_md5=attributes["md5"],
                             cache_key=provider(), declared_size=int(declared) if declared and declared.isdigit() else None,
                         )
                     except Exception as exc:
                         cache_error = exc
-                    if result is not None:
-                        return result
+                    else:
+                        if cached is not None and (result is None or cached.quality != "thumbnail"):
+                            return cached
+            if result is not None:
+                return result
             if not allow_remote or not native_url:
                 if cache_error is not None:
                     raise cache_error

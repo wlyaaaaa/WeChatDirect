@@ -325,6 +325,8 @@ wechat-direct sticker remove --account primary --id "<id>"
 ```
 
 - `add` 对目录只读当前层的 GIF、PNG、JPEG 和 WebP 文件。再运行一次可登记新增或替换的文件。聊天来源取同号 `context` 或 `wait-new` 的 `kind=emoji` 定位值，只用本机可读内容，拒绝缩略图。想记住哪天、哪个聊天或谁发来的，把已核实的信息写在该来源的 `--note` 里。
+- `.frames.png` 和 `.still.png` 是上文 `media-open` 及 `sticker open` 的预览专用后缀。登记目录时跳过这两类文件并计入 `skippedPreviews`，单独登记会返回 `sticker_preview_not_original`。请选原文件，普通 PNG 可直接登记。
+- 聊天表情原位置只剩缩略图时，显式打开会再查同一条消息的本机月缓存。若仍只有缩略图，`media-open` 保留可看的缩略图，表情库则尝试这张表情的其他已登记来源。普通消息列表不会为此额外打开缓存。
 - 相同字节只算一张，保留多个来源，重复登记会合并标签。目录回执列出前 20 个不同的 `ids` 和前 20 个读取缺口，完整计数看 `distinctItems` 和 `gapCount`。`find` 按标签、备注和文件名查找，空格分词全部匹配。省略 `--query` 可浏览，`--locator` 可从原消息反查。每页默认 20 条，`--limit` 可设 1–80，沿用原条件把 `nextOffset` 传给 `--offset` 续查。`tag` 替换全部标签，省略 `--tag` 清空。
 - `open` 逐一核对来源与登记时的 SHA-256。文件移动、被替换或聊天缓存消失时，只有其他来源仍匹配才能交付。新输出以后缀匹配实际格式，`quality=standard` 表示微信本机缓存提供的正常图。AI 实际打开 `view.path` 再判断用途和语气，动图按上文 `media-open` 的帧表和完整性说明查看。
 - 另有发送授权并核对目标后，才将 `send.account`、`send.path` 交给下文的 `helper`。GIF 用 `send-emoticon`，其他静态图片用 `send-image`。其他多帧格式仅供查看，`send=null`。不要把预览帧表当原件发出去。`open` 只交付文件，用完清理临时原件和预览。

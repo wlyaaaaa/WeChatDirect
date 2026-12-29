@@ -7,7 +7,7 @@ scheduled task, persistent command queue or automatic friend acceptance is used.
 from __future__ import annotations
 
 from collections import deque
-from contextlib import redirect_stdout
+from contextlib import ExitStack, closing, redirect_stdout
 import hashlib
 import hmac
 import importlib
@@ -365,25 +365,86 @@ def _image_worker_alive(pid):
         kernel.CloseHandle(handle)
 
 
+def _image_result_lock(result):
+    # Reuse the launcher's per-image mutex, keyed by the sibling cache index.
+    index = result.with_suffix("").with_suffix(".json")
+    return NamedLock("Local\\WeChatDirect.Image." + hashlib.sha256(str(index).encode()).hexdigest())
+
+
+def _exception_fields(exc, stage):
+    fields = {"stage": stage, "exceptionType": type(exc).__name__}
+    for name in ("errno", "winerror"):
+        value = getattr(exc, name, None)
+        if type(value) is int:
+            fields[name] = value
+    return fields
+
+
 def _image_download_worker():
-    request = json.load(sys.stdin)
-    settings = {key: Path(value) for key, value in request.pop("settings").items()}
-    result, deadline = Path(request.pop("result")), request.pop("deadline")
-    receipt = {"attempted": True, "reason": "native_image_download_unavailable"}
+    stage = "read_request"
+    temporary = None
     try:
-        for attempt in (1, 2):
-            media, receipt = download_bound_image(settings, deadline=deadline, **request)
-            receipt["attempts"] = attempt
-            if (media is not None or not receipt.get("downloadStarted")
-                    or receipt.get("reason") not in {"native_image_download_failed", "native_timeout"}
-                    or receipt.get("cleanup", {}).get("status") == "incomplete"
-                    or time.monotonic() >= deadline - 3.5):
-                break
-    except Exception:
-        pass  # Never persist a native exception, XML, CDN URL or key.
-    temporary = result.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"pending": False, "receipt": receipt}), encoding="utf-8")
-    os.replace(temporary, result)
+        request = json.load(sys.stdin)
+        stage = "parse_args"
+        settings = {key: Path(value) for key, value in request.pop("settings").items()}
+        result, deadline = Path(request.pop("result")), request.pop("deadline")
+        if (type(deadline) not in (int, float)
+                or request.keys() != {"account", "expected_wxid", "expected_sha256", "chat_id", "server_id", "attributes"}):
+            raise ValueError("invalid_image_request")
+        stage = "download_image"
+        with redirect_stdout(sys.stderr):
+            for attempt in (1, 2):
+                media, receipt = download_bound_image(settings, deadline=deadline, **request)
+                receipt["attempts"] = attempt
+                if (media is not None or not receipt.get("downloadStarted")
+                        or receipt.get("reason") not in {"native_image_download_failed", "native_timeout"}
+                        or receipt.get("cleanup", {}).get("status") == "incomplete"
+                        or time.monotonic() >= deadline - 3.5):
+                    break
+        stage = "write_result"
+        temporary = result.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"pending": False, "receipt": receipt}), encoding="utf-8")
+        stage = "replace_result"
+        # On Windows even a read-only poll can prevent replacement of the old file.
+        with closing(_image_result_lock(result)) as lock:
+            if not lock.acquire(max(0, deadline - time.monotonic())):
+                raise TimeoutError("image_result_busy")
+            os.replace(temporary, result)
+    except Exception as exc:
+        # The result path itself may be unusable. Only this small diagnostic goes to stdout.
+        try:
+            diagnostic = json.dumps(_exception_fields(exc, stage))
+            if len(diagnostic) < 1024:
+                print(diagnostic, flush=True)
+        except OSError:
+            pass  # The caller may already have timed out.
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _image_worker_exit(child, pid):
+    receipt = {"attempted": True, "reason": "native_image_worker_exited", "backgroundPending": False}
+    if child is None or child.pid != pid:
+        return receipt
+    try:
+        # Never wait for EOF or a descendant that inherited the pipe.
+        os.set_blocking(child.stdout.fileno(), False)
+        fields = json.loads(child.stdout.read1(1024) or b"")
+    except (OSError, ValueError):
+        return receipt
+    if (isinstance(fields, dict)
+            and fields.get("stage") in ("read_request", "parse_args", "download_image", "write_result", "replace_result")
+            and isinstance(fields.get("exceptionType"), str)
+            and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,79}", fields["exceptionType"])):
+        receipt.update(stage=fields["stage"], exceptionType=fields["exceptionType"])
+        for name in ("errno", "winerror"):
+            if type(fields.get(name)) is int:
+                receipt[name] = fields[name]
+    return receipt
 
 
 def download_image_for_open(settings, *, deadline, **request):
@@ -406,12 +467,15 @@ def download_image_for_open(settings, *, deadline, **request):
             return value if isinstance(value, dict) else {}
         except (OSError, ValueError):
             return {}
-    lock = NamedLock("Local\\WeChatDirect.Image." + hashlib.sha256(str(index).encode()).hexdigest())
-    try:
-        # A timed-out launcher lock cannot make an older completion record current.
-        if time.monotonic() >= deadline:
-            return None, {"attempted": False, "reason": "native_image_download_timeout", "backgroundPending": False}
-        if lock.acquire(max(0, deadline - time.monotonic())):
+
+    child = None
+    with ExitStack() as pipes:
+        with closing(_image_result_lock(result)) as lock:
+            # A timed-out launcher lock cannot make an older completion record current.
+            if time.monotonic() >= deadline:
+                return None, {"attempted": False, "reason": "native_image_download_timeout", "backgroundPending": False}
+            if not lock.acquire(max(0, deadline - time.monotonic())):
+                return None, {"attempted": True, "reason": "native_image_download_timeout", "backgroundPending": True}
             media = read_cached_image(settings, **cache)
             if media is not None:
                 return media, {"attempted": False, "reason": None, "cacheHit": True}
@@ -422,36 +486,32 @@ def download_image_for_open(settings, *, deadline, **request):
                 index.parent.mkdir(parents=True, exist_ok=True)
                 # DETACHED_PROCESS cancels CREATE_NO_WINDOW and lets the venv launcher's child open a console.
                 child = subprocess.Popen([sys.executable, "-c", "import wechat_helper; wechat_helper._image_download_worker()"],
-                    cwd=Path(__file__).resolve().parent, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    cwd=Path(__file__).resolve().parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                result.write_text(json.dumps({"pending": True, "pid": child.pid}), encoding="utf-8")
-                child.stdin.write(json.dumps(request | {"settings": {key: str(value) for key, value in settings.items()},
-                    "result": str(result), "deadline": deadline}).encode("utf-8"))
-                child.stdin.close()
-        else:
-            return None, {"attempted": True, "reason": "native_image_download_timeout", "backgroundPending": True}
-    finally:
-        lock.close()
-    while True:
-        state = record()
-        if state.get("pending") is False:
-            media = read_cached_image(settings, **cache)
-            if media is not None:
-                media = LocalMedia(media.payload, media.file_name, media.mime_type, "standard", source="native_helper_on_demand")
-            return media, state["receipt"]
-        if state.get("pending") and not _image_worker_alive(state.get("pid")):
-            if record().get("pending") is False:  # Completion can race the process liveness check.
-                continue
-            return None, {"attempted": True, "reason": "native_image_worker_exited", "backgroundPending": False}
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            media = read_cached_image(settings, **cache)
-            if media is not None:  # Download finished; only the safe disconnect is still pending.
-                media = LocalMedia(media.payload, media.file_name, media.mime_type, "standard", source="native_helper_on_demand")
-                return media, {"attempted": True, "reason": None, "backgroundPending": True, "cleanup": {"status": "pending"}}
-            return None, {"attempted": True, "reason": "native_image_download_timeout", "backgroundPending": True,
-                          "nextAction": "read_this_image_again_after_background_download"}
-        time.sleep(min(0.05, remaining))
+                pipes.enter_context(child.stdout)
+                with child.stdin:
+                    result.write_text(json.dumps({"pending": True, "pid": child.pid}), encoding="utf-8")
+                    child.stdin.write(json.dumps(request | {"settings": {key: str(value) for key, value in settings.items()},
+                        "result": str(result), "deadline": deadline}).encode("utf-8"))
+        while True:
+            with closing(_image_result_lock(result)) as lock:
+                state = record() if lock.acquire(0) else {}
+                if state.get("pending") and not _image_worker_alive(state.get("pid")):
+                    return None, _image_worker_exit(child, state.get("pid"))
+            if state.get("pending") is False:
+                media = read_cached_image(settings, **cache)
+                if media is not None:
+                    media = LocalMedia(media.payload, media.file_name, media.mime_type, "standard", source="native_helper_on_demand")
+                return media, state["receipt"]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                media = read_cached_image(settings, **cache)
+                if media is not None:  # Download finished; only the safe disconnect is still pending.
+                    media = LocalMedia(media.payload, media.file_name, media.mime_type, "standard", source="native_helper_on_demand")
+                    return media, {"attempted": True, "reason": None, "backgroundPending": True, "cleanup": {"status": "pending"}}
+                return None, {"attempted": True, "reason": "native_image_download_timeout", "backgroundPending": True,
+                              "nextAction": "read_this_image_again_after_background_download"}
+            time.sleep(min(0.05, remaining))
 
 
 def read_emoticon_cache_key(settings, *, expected_wxid, expected_sha256) -> bytes:
@@ -571,12 +631,8 @@ def _diagnostics(exc, stage):
         "这个微信进程已有机器人连接，请先正常退出另一实例": BRIDGE_BUSY,
     }
     message = str(exc)
-    result = {"stage": stage, "exceptionType": type(exc).__name__,
-              "diagnosticCode": known.get(message, "native_exception")}
-    for name in ("errno", "winerror"):
-        value = getattr(exc, name, None)
-        if type(value) is int:
-            result[name] = value
+    result = _exception_fields(exc, stage)
+    result["diagnosticCode"] = known.get(message, "native_exception")
     if result["diagnosticCode"] in LOGIN_DIAGNOSTICS:
         result["requiredAction"] = OWNER_RELOGIN
     match = re.fullmatch(r"接收 Hook 启动失败：(\d+)", message)

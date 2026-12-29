@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -109,7 +110,16 @@ def native(settings):
             return super().stop()
     module = Module()
     module.NativeTextService = lambda **options: setattr(module, "service", FakeService(**options)) or module.service
-    if mode == "login": module.find_account_process = lambda expected: (_ for _ in ()).throw(RuntimeError("等待绑定的机器人账号登录"))
+    if mode in ("login", "write_result", "replace_result"):
+        module.find_account_process = lambda expected: (_ for _ in ()).throw(RuntimeError("等待绑定的机器人账号登录"))
+        original = Path.write_text if mode == "write_result" else h.os.replace
+        def fail(path, *args, **kwargs):
+            if not str(path).endswith(".download.tmp"):
+                return original(path, *args, **kwargs)
+            sys.stderr.write("discarded-prefix" + "x" * 131072 + "\\n")
+            raise PermissionError(13, "synthetic-private-error", str(path), 5)
+        if mode == "write_result": Path.write_text = fail
+        if mode == "replace_result": h.os.replace = fail
     h.take_send_turn = lambda *args, **kwargs: SimpleNamespace(close=lambda: log("turn"))
     images = h._image_cache_paths(settings, "secondary", COMMITMENT, h.hashlib.md5(b"filehelper").hexdigest(), 123)[1]
     path = images / "normal.png"
@@ -122,7 +132,7 @@ def native(settings):
     h.importlib.import_module = modules.__getitem__
     return module
 h.native_module = native
-print("ready", flush=True)
+if "warmup" in sys.argv: print("ready", flush=True)
 h._image_download_worker()
 '''
 
@@ -136,23 +146,91 @@ class ImageWorkerTests(unittest.TestCase):
         self.root = self.case.settings["state_root"]
         self.request = dict(account="secondary", expected_wxid="wxid_synthetic", expected_sha256=self.case.sha,
             chat_id="filehelper", server_id=123, attributes={"aeskey": "private-key", "cdnmidimgurl": "https://private.invalid"})
-        self.children, self.spawn = [], subprocess.Popen
+        self.children, self.popen = [], subprocess.Popen
         self.addCleanup(self.finish)
+
+    def spawn(self, arguments, **kwargs):
+        mode = (self.root / "mode").read_text()
+        kwargs["stderr"] = subprocess.PIPE
+        child = self.popen(arguments, **kwargs)
+        tail = bytearray()
+
+        def drain():
+            with child.stderr as stream:
+                while chunk := stream.read1(4096):
+                    tail.extend(chunk)
+                    del tail[:-4096]
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        self.children.append((mode, child, reader, tail))
+        return child
 
     def launch(self, arguments, **kwargs):
         self.assertNotIn("private", repr(arguments))
         self.assertTrue(kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW)
         time.sleep(0.03)  # Expose callers racing a previous receipt while the next child starts.
-        child = self.spawn(arguments[:-1] + [SYNTHETIC_WORKER], **kwargs)
-        self.children.append(child)
-        return child
+        return self.spawn(arguments[:-1] + [SYNTHETIC_WORKER], **kwargs)
 
     def run_download(self, seconds=5):
         return cache.helper.download_image_for_open(self.case.settings, deadline=time.monotonic() + seconds, **self.request)
 
     def finish(self):
-        for child in self.children:
-            self.assertEqual(child.wait(timeout=5), 0)
+        failures = []
+        while self.children:
+            mode, child, reader, tail = self.children[0]
+            deadline = time.monotonic() + 5
+            code = child.wait(timeout=5)
+            self.children.pop(0)
+            reader.join(timeout=max(0, deadline - time.monotonic()))
+            if code:
+                failures.append(f"{mode} exit={code} stderr tail:\n{tail.decode('utf-8', errors='replace')}")
+        if failures:
+            self.fail("\n".join(failures))
+
+    def test_worker_failure_is_reported_once_with_only_safe_receipt_fields(self):
+        for mode in ("write_result", "replace_result"):
+            with self.subTest(mode=mode), patch.object(cache.helper.subprocess, "Popen", side_effect=self.launch):
+                (self.root / "mode").write_text(mode)
+                media, receipt = self.run_download(10)
+                with self.assertRaises(AssertionError) as failure:
+                    self.finish()
+                self.finish()  # Cleanup must not report this process again.
+                message = str(failure.exception)
+                self.assertIn(f"{mode} exit=1 stderr tail:", message)
+                self.assertIn("PermissionError", message)
+                self.assertNotIn("discarded-prefix", message)
+                self.assertLess(len(message), 4200)
+                self.assertIsNone(media)
+                self.assertEqual(receipt, {"attempted": True, "reason": "native_image_worker_exited",
+                    "backgroundPending": False, "stage": mode, "exceptionType": "PermissionError",
+                    "errno": 13, "winerror": 5})
+                result = self.case.index.with_suffix(".download.json")
+                self.assertEqual(set(json.loads(result.read_text())), {"pending", "pid"})
+                self.assertFalse(result.with_suffix(".tmp").exists())
+
+    def test_login_result_can_be_published_during_a_slow_poll(self):
+        (self.root / "mode").write_text("login")
+        result = self.case.index.with_suffix(".download.json")
+        temporary, read_text = result.with_suffix(".tmp"), Path.read_text
+        deadline = time.monotonic() + 5
+
+        def slow_poll(path, *args, **kwargs):
+            if path != result:
+                return read_text(path, *args, **kwargs)
+            with path.open("r", encoding="utf-8") as stream:
+                data = stream.read()
+                if json.loads(data).get("pending"):
+                    # Keep the old Windows file handle open as the worker tries to replace it.
+                    while not temporary.exists() and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                    time.sleep(0.03)
+                return data
+
+        with patch.object(cache.helper.subprocess, "Popen", side_effect=self.launch), patch.object(Path, "read_text", slow_poll):
+            _, receipt = self.run_download(10)
+            self.finish()
+        self.assertEqual(receipt["reason"], "bound_account_not_logged_in")
 
     def test_success_retry_and_login_use_real_worker_and_cleanup(self):
         for mode, attempts, trace in (("success", 1, ["download", "stop", "turn"]),
@@ -177,20 +255,23 @@ class ImageWorkerTests(unittest.TestCase):
         # Exercise timeout *during* the download. Importing Python/Pillow alone
         # can consume the 350 ms budget before the fake service even starts.
         worker = self.enterContext(self.spawn(
-            [sys.executable, "-c", SYNTHETIC_WORKER], cwd=Path(cli.__file__).parent,
+            [sys.executable, "-c", SYNTHETIC_WORKER, "warmup"], cwd=Path(cli.__file__).parent,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
         ))
-        self.assertEqual(worker.stdout.readline().strip(), b"ready")
+        ready = worker.stdout.readline()
+        if not ready:
+            self.finish()
+        self.assertEqual(ready.strip(), b"ready")
         result = self.case.index.with_suffix(".download.json")
         result.parent.mkdir(parents=True)
         result.write_text(json.dumps({"pending": False, "receipt": {"reason": "previous_failure"}}))
-        with (patch.object(self, "spawn", return_value=worker),
+        with (patch.object(self, "spawn", return_value=worker) as spawn,
               patch.object(cache.helper.subprocess, "Popen", side_effect=self.launch),
               ThreadPoolExecutor(2) as pool):
             started = time.monotonic()
             results = list(pool.map(lambda _: self.run_download(0.35), range(2)))
             self.assertLess(time.monotonic() - started, 0.65)
-            self.assertEqual(len(self.children), 1)
+            self.assertEqual(spawn.call_count, 1)
             for media, receipt in results:
                 self.assertIsNone(media)
                 self.assertEqual(receipt["reason"], "native_image_download_timeout")

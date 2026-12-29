@@ -54,53 +54,75 @@ def _count_timer(output):
 def write_local_message_count(output, path_for_read=Path):
     """Count both bound accounts for the existing night's isolated subprocess."""
     from wechat_cli import (ACCOUNT_LABELS, LOCAL_TIMEZONE, ProductError,
-        _account_config, _check_personal_access, _read_config, _reader,
-        _resolve_config_path, _write_json_atomic)
+        _account_config, _check_personal_access, _plaintext_cache_setting,
+        _read_config, _reader, _resolve_config_path, _write_json_atomic)
     from wechat_source import _quote_identifier
 
     if os.environ.get("AGENTS_BACKGROUND_AUTOMATION") != "1":
         _check_personal_access()
     step = _count_timer(output)
     step("config")
-    # The night check runs in its own process and does not keep decrypted copies.
-    os.environ["WECHAT_DIRECT_CACHE"] = "0"
-    config = _read_config(path_for_read(_resolve_config_path(None)))
-    cutoff = int(datetime.now(LOCAL_TIMEZONE).timestamp())
-    counts = {}
-    for label in ACCOUNT_LABELS:
-        step("account", label)
-        account = _account_config(config, label)
-        account["config_path"] = str(path_for_read(account["config_path"]))
-        account["local_state_path"] = str(path_for_read(account["local_state_path"]))
-        with _reader(account, cutoff) as reader:
-            step("discover", label)
-            chat = reader._message_database_sources()
-            if not chat:
-                raise ProductError("wechat_local_message_shards_missing")
-            business = [path for path in reader._database_files() if path.parent.name.casefold() == "message"
-                        and re.fullmatch(r"biz_message_\d+\.db", path.name, re.I)]
-            rows = tables = 0
-            for shard in (*chat, *business):
-                kind = "business" if shard.name.lower().startswith("biz_") else "chat"
-                number = int(shard.stem.rsplit("_", 1)[1])
-                step(kind + ".open", label, number)
-                db = reader._open(shard)
-                step(kind + ".count", label, number)
-                for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'Msg_*'"):
-                    if re.fullmatch(r"Msg_[0-9a-f]{32}", name):
-                        rows += db.execute(f"SELECT COUNT(*) FROM {_quote_identifier(name)}").fetchone()[0]
-                        tables += 1
-            if not tables:
-                raise ProductError("wechat_local_message_tables_missing")
-            counts[label] = rows
-            step("close", label)
-    step("write")
-    # This output has one writer under the night runner lock. An interrupted
-    # previous attempt may have left the atomic writer's disposable staging file.
-    output.with_name(output.name + ".incomplete").unlink(missing_ok=True)
-    _write_json_atomic(output, dict(v=1, at=datetime.now(LOCAL_TIMEZONE).isoformat(),
-        messages=dict(counts, total=sum(counts.values()))))
-    step()
+    # Reuse a configured persistent plaintext cache (verified via main signature,
+    # page reserves, and WAL merge); only disable caching when no persistent root is
+    # configured so unconfigured hosts and isolated tests do not create stray copies.
+    saved_env = {}
+    cache_flag = os.environ.get("WECHAT_DIRECT_CACHE", "").strip()
+    cache_root = "" if cache_flag == "0" else (
+        os.environ.get("WECHAT_DIRECT_CACHE_ROOT", "").strip()
+        or (_plaintext_cache_setting() or "").strip()
+    )
+    if not cache_flag and not cache_root:
+        saved_env["WECHAT_DIRECT_CACHE"] = os.environ.get("WECHAT_DIRECT_CACHE")
+        os.environ["WECHAT_DIRECT_CACHE"] = "0"
+    elif cache_flag != "0" and cache_root:
+        mapped_root = Path(path_for_read(cache_root))
+        if mapped_root != Path(cache_root):
+            saved_env["WECHAT_DIRECT_CACHE_ROOT"] = os.environ.get("WECHAT_DIRECT_CACHE_ROOT")
+            os.environ["WECHAT_DIRECT_CACHE_ROOT"] = str(mapped_root)
+    try:
+        config = _read_config(path_for_read(_resolve_config_path(None)))
+        cutoff = int(datetime.now(LOCAL_TIMEZONE).timestamp())
+        counts = {}
+        for label in ACCOUNT_LABELS:
+            step("account", label)
+            account = _account_config(config, label)
+            account["config_path"] = str(path_for_read(account["config_path"]))
+            account["local_state_path"] = str(path_for_read(account["local_state_path"]))
+            with _reader(account, cutoff) as reader:
+                step("discover", label)
+                chat = reader._message_database_sources()
+                if not chat:
+                    raise ProductError("wechat_local_message_shards_missing")
+                business = [path for path in reader._database_files() if path.parent.name.casefold() == "message"
+                            and re.fullmatch(r"biz_message_\d+\.db", path.name, re.I)]
+                rows = tables = 0
+                for shard in (*chat, *business):
+                    kind = "business" if shard.name.lower().startswith("biz_") else "chat"
+                    number = int(shard.stem.rsplit("_", 1)[1])
+                    step(kind + ".open", label, number)
+                    db = reader._open(shard)
+                    step(kind + ".count", label, number)
+                    for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'Msg_*'"):
+                        if re.fullmatch(r"Msg_[0-9a-f]{32}", name):
+                            rows += db.execute(f"SELECT COUNT(*) FROM {_quote_identifier(name)}").fetchone()[0]
+                            tables += 1
+                if not tables:
+                    raise ProductError("wechat_local_message_tables_missing")
+                counts[label] = rows
+                step("close", label)
+        step("write")
+        # This output has one writer under the night runner lock. An interrupted
+        # previous attempt may have left the atomic writer's disposable staging file.
+        output.with_name(output.name + ".incomplete").unlink(missing_ok=True)
+        _write_json_atomic(output, dict(v=1, at=datetime.now(LOCAL_TIMEZONE).isoformat(),
+            messages=dict(counts, total=sum(counts.values()))))
+        step()
+    finally:
+        for key, previous in saved_env.items():
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
 
 
 def fingerprint(root):

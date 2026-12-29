@@ -135,3 +135,62 @@ class LiveSnapshotTests(unittest.TestCase):
             live.write_snapshot(root)
             self.assertEqual(live.load(root / "live.snapshot.json")["metrics"]["identity_coverage"],
                 "2 份档案里 1 份按新版核对过说话人，另 1 份等下次点名同步再核；没核对就保留的消息 0 条")
+
+    def test_write_local_message_count_cache_policy(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        table = "Msg_" + "b" * 32
+        db.execute(f"CREATE TABLE {table}(message_content TEXT)")
+        db.execute(f"INSERT INTO {table} VALUES ('row')")
+        chat = Path("private-name/message/message_0.db")
+        config = {slot: dict(config_path="private-name", local_state_path="private-path")
+                  for slot in cli.ACCOUNT_LABELS}
+        for setting, initial_env, mapper, expected_in_reader in (
+            ("E:/Cache/WeChatDirect/plain-cache", {}, Path, (None, None)),
+            (None, {}, Path, ("0", None)),
+            (None, {"WECHAT_DIRECT_CACHE": ""}, Path, ("0", None)),
+            (None, {"WECHAT_DIRECT_CACHE": "1"}, Path, ("1", None)),
+            (None, {"WECHAT_DIRECT_CACHE_ROOT": "E:/Custom/cache"}, Path, (None, "E:/Custom/cache")),
+            ("E:/Cache/WeChatDirect/plain-cache", {"WECHAT_DIRECT_CACHE": "0"}, Path, ("0", None)),
+            ("E:/Gated/cache", {}, lambda p: Path("E:/Real/cache") if str(p) == "E:/Gated/cache" else Path(p),
+             (None, str(Path("E:/Real/cache")))),
+        ):
+            observed = []
+            reader = MagicMock()
+            reader.__enter__.return_value = reader
+            reader._message_database_sources.return_value = [chat]
+            reader._database_files.return_value = [chat]
+            reader._open.return_value = db
+
+            def fake_reader(account, cutoff):
+                observed.append((os.environ.get("WECHAT_DIRECT_CACHE"), os.environ.get("WECHAT_DIRECT_CACHE_ROOT")))
+                return reader
+
+            with (self.subTest(setting=setting, initial_env=initial_env),
+                  tempfile.TemporaryDirectory() as td,
+                  patch.dict(os.environ, {}, clear=False),
+                  patch.object(cli, "_plaintext_cache_setting", return_value=setting),
+                  patch.object(cli, "_read_config", return_value=config),
+                  patch.object(cli, "_reader", side_effect=fake_reader)):
+                os.environ.pop("WECHAT_DIRECT_CACHE", None)
+                os.environ.pop("WECHAT_DIRECT_CACHE_ROOT", None)
+                os.environ.update(initial_env)
+                live.write_local_message_count(Path(td) / "count.json", path_for_read=mapper)
+                self.assertEqual(observed, [expected_in_reader, expected_in_reader])
+                self.assertEqual(os.environ.get("WECHAT_DIRECT_CACHE"), initial_env.get("WECHAT_DIRECT_CACHE"))
+                self.assertEqual(os.environ.get("WECHAT_DIRECT_CACHE_ROOT"), initial_env.get("WECHAT_DIRECT_CACHE_ROOT"))
+        # Verify environment restoration even when reader raises midway.
+        with (tempfile.TemporaryDirectory() as td,
+              patch.dict(os.environ, {}, clear=False),
+              patch.object(cli, "_plaintext_cache_setting", return_value="E:/Gated/cache"),
+              patch.object(cli, "_read_config", return_value=config),
+              patch.object(cli, "_reader", side_effect=RuntimeError("boom"))):
+            os.environ.pop("WECHAT_DIRECT_CACHE", None)
+            os.environ.pop("WECHAT_DIRECT_CACHE_ROOT", None)
+            with self.assertRaises(RuntimeError):
+                live.write_local_message_count(
+                    Path(td) / "count.json",
+                    path_for_read=lambda p: Path("E:/Real/cache") if str(p) == "E:/Gated/cache" else Path(p),
+                )
+            self.assertIsNone(os.environ.get("WECHAT_DIRECT_CACHE"))
+            self.assertIsNone(os.environ.get("WECHAT_DIRECT_CACHE_ROOT"))

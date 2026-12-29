@@ -41,6 +41,9 @@ class FakeReader:
     def close(self):
         self.closed = True
 
+    def contact_directory_version(self):
+        return (self.account_identity_commitment,)
+
     def list_contacts(self, *, include_unregistered=False):
         return [
             {

@@ -3,14 +3,19 @@ from __future__ import annotations
 import isolation  # noqa: F401
 
 import argparse
+from contextlib import closing, redirect_stderr
 import hashlib
+import io
+import json
 from pathlib import Path
 import sqlite3
+import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import wechat_cli
-from wechat_source import DirectWeChatReader
+from wechat_source import DirectWeChatReader, read_timings
 
 
 SESSION_ID = "wxid-synthetic-contact"
@@ -148,6 +153,36 @@ def _public_identity(message: dict[str, object]) -> tuple[str, str] | None:
 
 
 class ContextPagingTests(unittest.TestCase):
+    def test_every_boundary_against_unsliced_merge_with_ties_and_untimed_rows(self):
+        rows = [_message_row(local_id=i if i % 11 else 0, server_id=i if i % 5 else 0,
+                             create_time=i // 7 if i > 4 else None, sort_seq=i % 2,
+                             content=str(i)) for i in range(1, 112)]
+        source = SyntheticReader([rows, [r for r in rows if r[2] and r[2] % 3 == 0]])
+        self.addCleanup(source.close)
+        queries = []
+        source.shards[0][1].set_trace_callback(queries.append)
+        for since, around, fallback in ((0, None, False), (0, 8, False),
+                                        (None, None, False), (0, None, True)):
+            if fallback:
+                for i, (_, connection) in enumerate(source.shards):
+                    connection.execute(f"DROP INDEX idx_{i}_time")
+            options = dict(since_s=since, end_s=80, around_s=around,
+                           allow_unindexed_time_fallback=fallback)
+            full = source.reader.fetch_messages(SESSION_ID, limit=500, **options)["messages"]
+            remaining = sorted(full, key=_message_key)
+            before = None
+            while remaining:
+                queries.clear()
+                page = source.reader.fetch_messages(SESSION_ID, limit=3, before_key=before, **options)
+                expected, remaining = remaining[-3:], remaining[:-3]
+                self.assertEqual(page["messages"], [item for item in full if item in expected])
+                self.assertEqual(page["sync"]["hasMore"], bool(remaining))
+                upper = before[1] if before and before[0] and around is None else 80
+                sql = next(q for q in queries if "ORDER BY" in q and "AS _rowid" in q)
+                self.assertIn(f"create_time <= {upper} ", sql)
+                before = expected[0]["_pageKey"] if remaining else None
+                self.assertEqual(page["sync"]["nextBeforeKey"], before)
+
     def test_self_group_page_resolves_other_sender_quote_outside_selection(self):
         group = 'synthetic-group@chatroom'
         group_table = 'Msg_' + hashlib.md5(group.encode(), usedforsecurity=False).hexdigest()
@@ -507,6 +542,111 @@ class ContextPagingTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "partial")
         self.assertEqual(result["search"]["status"], "indeterminate_content_gaps")
+
+
+class PagedSearchTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config = self.root / "accounts.json"
+        accounts = {}
+        for slot in ("primary", "secondary"):
+            storage = self.root / slot / "db_storage"
+            (storage / "message").mkdir(parents=True)
+            digest = wechat_cli._sha256(slot.encode())
+            accounts[slot] = dict(config_path=slot, local_state_path="unused",
+                                  expected_source_identity_sha256=digest,
+                                  expected_moments_author_sha256=digest)
+            with closing(sqlite3.connect(storage / "contact.db")) as db:
+                db.execute("CREATE TABLE contact(username, alias, remark, nick_name)")
+                db.execute("INSERT INTO contact VALUES(?, '', '同名', '')", (SESSION_ID,))
+                db.commit()
+            with closing(sqlite3.connect(storage / "session.db")) as db:
+                db.execute("CREATE TABLE SessionTable(username, last_timestamp)")
+                db.execute("INSERT INTO SessionTable VALUES(?, 50)", (SESSION_ID,))
+                db.commit()
+            rows = [_message_row(local_id=i, server_id=i, create_time=i, sort_seq=i,
+                                 status=99 if i == 1 else 2,
+                                 content=slot + (" needle" if i == 1 else str(i)))
+                    for i in range(1, 11)]
+            self.shard(slot, 0, rows)
+            self.shard(slot, 1, rows[::2])
+        self.config.write_text(json.dumps(accounts), encoding="utf-8")
+        self.enterContext(patch("wechat_source.load_direct_source_identity",
+                                side_effect=lambda slot, _: (self.root / slot, "0" * 64, slot)))
+        self.enterContext(patch.object(wechat_cli.time, "time", return_value=1000))
+
+    def shard(self, slot, index, rows):
+        path = self.root / slot / "db_storage" / "message" / f"message_{index}.db"
+        with closing(_make_shard(str(index), rows)[1]) as src, closing(sqlite3.connect(path)) as db:
+            src.backup(db)
+
+    def request(self, slot):
+        return wechat_cli.parser().parse_args([
+            "context", "--config", str(self.config), "--account", slot, "--contact", "同名",
+            "--since", "1970-01-01T00:00:00Z", "--until", "1970-01-01T00:01:00Z",
+            "--contains", "needle", "--scan-limit", "2", "--return-limit", "1", "--self-only",
+        ])
+
+    def test_each_slot_matches_separate_calls_through_four_empty_pages(self):
+        for slot in ("primary", "secondary"):
+            args = self.request(slot)
+            with read_timings() as profile:
+                pages = list(wechat_cli.iter_context_pages(args, max_pages=5))
+            self.assertEqual(profile["counts"]["targetReuses"], 4)
+            self.assertEqual(profile["counts"]["shardsProbed"], 2)
+            self.assertEqual(profile["counts"]["catalogReuses"], 4)
+            self.assertEqual([p["search"]["status"] for p in pages], ["not_found_in_page"] * 4 + ["matched"])
+            self.assertEqual(pages[-1]["messages"][0]["content"], slot + " needle")
+            self.assertEqual(pages[-1]["messages"][0]["senderRole"], "unknown")
+            for page in pages:
+                self.assertEqual(page, wechat_cli._context_result(args))
+                args.cursor = (page["continuation"] or {}).get("cursor")
+        with self.assertRaisesRegex(wechat_cli.ProductError, "contact_ambiguous"):
+            next(wechat_cli.iter_context_pages(self.request("auto"), max_pages=5))
+
+    def test_new_shard_and_changed_contacts_are_not_hidden(self):
+        pages = wechat_cli.iter_context_pages(self.request("primary"), max_pages=5)
+        self.assertFalse(next(pages)["messages"])
+        self.shard("primary", 2, [_message_row(local_id=51, server_id=51, create_time=8,
+                                               sort_seq=51, content="needle new", status=2)])
+        self.assertEqual(next(pages)["messages"][0]["content"], "needle new")
+        storage = self.root / "primary" / "db_storage"
+        with closing(sqlite3.connect(storage / "contact.db")) as db:
+            db.execute("UPDATE contact SET remark='改名'")
+            db.commit()
+        with self.assertRaisesRegex(wechat_cli.ProductError, "contact_not_found"):
+            next(pages)
+
+    def test_alias_change_must_not_rebind_a_live_cursor(self):
+        storage = self.root / "primary" / "db_storage"
+        with closing(sqlite3.connect(storage / "session.db")) as db:
+            db.execute("INSERT INTO SessionTable VALUES(?, 50)", (OTHER_SESSION_ID,))
+            db.commit()
+        pages = wechat_cli.iter_context_pages(self.request("primary"), max_pages=5)
+        self.assertFalse(next(pages)["messages"])
+        alias = dict(name="同名", account="primary", nativeId=OTHER_SESSION_ID,
+                     chatType="private", label="其他", addedAt="2026-01-01")
+        (self.root / "aliases.json").write_text(json.dumps(
+            dict(schema="wechat-direct.aliases.v1", aliases=[alias])), encoding="utf-8")
+        with self.assertRaisesRegex(wechat_cli.ProductError, "context_cursor_target_mismatch"):
+            next(pages)
+
+    def test_timings_preserve_stdout_and_manifest(self):
+        args = self.request("primary")
+        outputs = []
+        for args.timings in (False, True):
+            output, debug = SimpleNamespace(buffer=io.BytesIO()), io.StringIO()
+            with patch.object(wechat_cli.sys, "stdout", output), redirect_stderr(debug):
+                self.assertEqual(wechat_cli.command_context(args), 0)
+            outputs.append(output.buffer.getvalue())
+            if not args.timings:
+                self.assertFalse(debug.getvalue())
+        self.assertEqual(*outputs)
+        profile = json.loads(debug.getvalue())["contextTimings"]
+        self.assertEqual(profile["counts"]["scratchFallbacks"], 4)
+        self.assertEqual(profile["counts"]["shardsProbed"], 2)
+        self.assertTrue(all(value >= 0 for value in profile["stagesMs"].values()))
+        self.assertAlmostEqual(sum(profile["stagesMs"].values()), profile["elapsedMs"], delta=0.01)
 
 
 if __name__ == "__main__":

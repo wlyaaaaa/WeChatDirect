@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from contextlib import redirect_stdout
+from copy import deepcopy
+import dataclasses
 from functools import wraps
 from types import SimpleNamespace
 import base64
@@ -31,7 +33,7 @@ import subprocess
 import sys
 import time
 import unicodedata
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
 import wechat_paced as paced
@@ -40,8 +42,11 @@ from wechat_source import (
     DirectWeChatReader,
     MediaNotOpenableError,
     WeChatDirectError,
+    count_read,
     load_direct_source_identity,
     moments_author_identity,
+    read_stage,
+    read_timings,
 )
 from wechat_storage import (
     StorageError,
@@ -166,6 +171,7 @@ def _sha256(value: bytes) -> str:
     return "sha256:" + hashlib.sha256(value).hexdigest()
 
 
+@read_stage("accountContact")
 def _read_config(path: Path) -> dict[str, dict[str, str]]:
     try:
         value = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -655,12 +661,13 @@ def _sender_role_counts(messages: list[Mapping[str, Any]]) -> dict[str, int]:
     return counts
 
 
+@read_stage("accountContact")
 def _contact_directory(
-    reader: DirectWeChatReader, session_native_id: str
+    reader: DirectWeChatReader, session_native_id: str, *, known_contacts=None
 ) -> list[dict[str, Any]]:
     directory = {
         str(item["nativeId"]): dict(item)
-        for item in reader.list_contacts()
+        for item in (reader.list_contacts() if known_contacts is None else known_contacts)
         if item.get("nativeId")
     }
     if session_native_id.casefold().endswith("@chatroom"):
@@ -670,6 +677,17 @@ def _contact_directory(
     return list(directory.values())
 
 
+@dataclasses.dataclass
+class _ContextPages:
+    """One fixed query only. Do not hold readers or cache locks between pages."""
+    target_key: tuple | None = None
+    target: dict | None = None
+    known_contacts: list[dict] | None = None
+    directory: dict | None = None
+    catalog: dict = dataclasses.field(default_factory=dict)
+
+
+@read_stage("accountContact")
 def _resolve_contact(
     config: Mapping[str, Mapping[str, str]],
     *,
@@ -681,6 +699,7 @@ def _resolve_contact(
     aliases_path: Path | None = None,
     use_aliases: bool = True,
     prefer_native_id: bool = False,
+    pages: _ContextPages | None = None,
 ) -> tuple[str, DirectWeChatReader, dict[str, Any]]:
     normalized = _normalize_name(query)
     if not normalized:
@@ -711,6 +730,15 @@ def _resolve_contact(
         for label in labels:
             reader = _reader(_account_config(config, label), cutoff_s)
             readers[label] = reader
+            # Auto must still evaluate every account. Each continuation is
+            # pinned to one slot and rechecks its native identity in _reader.
+            if pages is not None and len(labels) == 1:
+                key = (label, config[label], query, chat_type, entries,
+                       reader.contact_directory_version())
+                if pages.target_key == key and pages.target is not None:
+                    count_read("targetReuses")
+                    return label, readers.pop(label), deepcopy(pages.target)
+                pages.target_key = key
             for contact in reader.list_contacts():
                 all_contacts.append((label, dict(contact)))
                 native_id = str(contact.get("nativeId") or "").casefold()
@@ -796,6 +824,11 @@ def _resolve_contact(
             )
         selected_label, selected_contact = matches[0]
         selected_contact["resolution"].update(details)
+        if pages is not None:
+            pages.directory = None
+            pages.catalog.clear()
+            pages.known_contacts = [item for slot, item in all_contacts if slot == selected_label]
+            pages.target = deepcopy(selected_contact) if len(labels) == 1 else None
         selected_reader = readers.pop(selected_label)
         return selected_label, selected_reader, selected_contact
     finally:
@@ -1038,6 +1071,7 @@ def _message_receipt(
     return result
 
 
+@read_stage("readFilter")
 def _select_window(
     messages: list[dict[str, Any]],
     *,
@@ -1087,6 +1121,7 @@ def _select_window(
     return messages[start:end], anchor - start
 
 
+@read_stage("readFilter")
 def _attach_quote_targets(
     reader: DirectWeChatReader,
     *,
@@ -1197,6 +1232,14 @@ def _read_context_cursor(value: str | None) -> dict[str, Any] | None:
         raise ProductError("context_cursor_invalid") from exc
 
 
+@read_stage("readFilter")
+def _keyword_matches(scanned, contains):
+    if not contains:
+        return []
+    wanted = contains.casefold()
+    return [item for item in scanned if wanted in str(item.get("content") or "").casefold()]
+
+
 def _context_result_raw(
     args: argparse.Namespace, *, part_cursor: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -1254,6 +1297,7 @@ def _context_result_raw(
         raise ProductError("time_window_reversed")
     if around_s is not None and not since_s <= around_s <= end_s:
         raise ProductError("context_anchor_outside_requested_window")
+    pages = getattr(args, "_context_pages", None)
     config = _read_config(_resolve_config_path(getattr(args, "config", None)))
     label, reader, contact = _resolve_contact(
         config,
@@ -1263,6 +1307,7 @@ def _context_result_raw(
         chat_type=chat_type,
         allow_partial=True,
         aliases_path=_aliases_path(_resolve_config_path(getattr(args, "config", None))),
+        pages=pages,
     )
     try:
         identity = "sha256:" + reader.account_identity_commitment
@@ -1287,6 +1332,8 @@ def _context_result_raw(
         fetch_limit = int(args.scan_limit)
         if around_s is not None and not (reading and contains):
             fetch_limit = min(fetch_limit, return_limit)
+        if pages is not None:
+            reader._context_catalog = pages.catalog
         fetched = reader.fetch_messages(
             str(contact["nativeId"]),
             since_s=since_s,
@@ -1299,10 +1346,7 @@ def _context_result_raw(
         scanned = list(fetched.get("messages") or [])
         sync = fetched.get("sync") or {}
         scan_has_more = bool(sync.get("hasMore"))
-        matches = [
-            item for item in scanned
-            if contains.casefold() in str(item.get("content") or "").casefold()
-        ] if contains else []
+        matches = _keyword_matches(scanned, contains)
         match_count = len(matches) if contains else None
         content_gaps = sum(bool(item.get("contentGap")) for item in scanned)
         if contains and not match_count:
@@ -1357,10 +1401,16 @@ def _context_result_raw(
                     }
                 )
             ).decode("ascii")
-        contacts = {
-            str(item["nativeId"]): item
-            for item in _contact_directory(reader, str(contact["nativeId"]))
-        }
+        contacts = pages.directory if pages is not None else None
+        if contacts is None:
+            directory = _contact_directory(
+                reader, str(contact["nativeId"]),
+                known_contacts=pages.known_contacts if pages is not None else None,
+            )
+            contacts = {str(item["nativeId"]): item for item in directory}
+            if pages is not None:
+                pages.directory = contacts
+                pages.known_contacts = None
         quote_targets, gaps = _attach_quote_targets(
             reader,
             session_native_id=str(contact["nativeId"]),
@@ -1508,6 +1558,31 @@ def _part_cursor(value: dict[str, Any]) -> str:
 
 
 def _context_result(args: argparse.Namespace) -> dict[str, Any]:
+    if not getattr(args, "timings", False):
+        return _bounded_context_result(args)
+    with read_timings() as timings:
+        result = _bounded_context_result(args)
+    print(json.dumps({"contextTimings": timings}, separators=(",", ":")), file=sys.stderr)
+    return result
+
+
+def iter_context_pages(args: argparse.Namespace, *, max_pages: int | None) -> Iterator[dict[str, Any]]:
+    """Follow the original cursors within one query, including empty keyword pages."""
+    request = argparse.Namespace(**vars(args))
+    if max_pages != 1:
+        request._context_pages = _ContextPages()
+    page = 0
+    while max_pages is None or page < max_pages:
+        result = _context_result(request)
+        cursor = (result.get("continuation") or {}).get("cursor")
+        yield result
+        if not cursor:
+            return
+        request.cursor = cursor
+        page += 1
+
+
+def _bounded_context_result(args: argparse.Namespace) -> dict[str, Any]:
     budget = int(getattr(args, "byte_limit", MAX_OUTPUT_BYTES))
     if not 32 * 1024 <= budget <= MAX_OUTPUT_BYTES:
         raise ProductError("context_byte_limit_invalid")
@@ -1528,6 +1603,8 @@ def _context_result(args: argparse.Namespace) -> dict[str, Any]:
         return result
     copied = argparse.Namespace()
     vars(copied).update(vars(args))
+    if not hasattr(copied, "_context_pages"):
+        copied._context_pages = _ContextPages()
     epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
     copied.until = (
         epoch + timedelta(seconds=result["requestedWindow"]["untilS"])
@@ -5313,12 +5390,9 @@ def _paced_read(args, query, *window) -> list[dict[str, Any]]:
     if args.chat_type:
         argv += ["--chat-type", args.chat_type]
     messages, request = [], parser().parse_args(argv)
-    while True:
-        result = _context_result(request)
+    for result in iter_context_pages(request, max_pages=None if "--since" in window else 1):
         messages = result.get("messages", []) + messages
-        if "--since" not in window or not result.get("continuation"):
-            return messages
-        request.cursor = result["continuation"]["cursor"]
+    return messages
 
 
 def _paced_brief(message, now=None) -> dict[str, Any]:
@@ -5808,6 +5882,8 @@ def parser() -> argparse.ArgumentParser:
 
     context = commands.add_parser("context", help="read one bounded chat context")
     _add_context_arguments(context, reading=True)
+    context.add_argument("--timings", action="store_true",
+                         help="write read stage timings and cache counts as JSON to stderr")
     context.set_defaults(handler=command_context)
 
     changes = commands.add_parser(

@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 import ctypes
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from functools import cached_property, lru_cache
+from functools import cached_property, lru_cache, wraps
 import hashlib
 import hmac
 import json
@@ -48,6 +51,53 @@ MAX_DECOMPRESSED_MESSAGE_BYTES = 4 * 1024 * 1024
 MAX_MESSAGE_SCHEMA_PROBE_PAGES_PER_SHARD = 4_096
 MAX_MESSAGE_SCHEMA_PROBE_WAL_FRAMES = 131_072
 MESSAGE_FETCH_PAGE_SIZE = 512
+
+
+_read_profile = ContextVar("wechat_read_profile", default=None)
+
+
+@contextmanager
+def read_timings():
+    """Collect exclusive stage times for one opt-in read, including byte-limit retries."""
+    stages = Counter(dict.fromkeys(("accountContact", "shardProbe", "cache", "fallback",
+                                    "readFilter", "mediaBinding"), 0))
+    counts = Counter(dict.fromkeys(("cacheHits", "cacheRebuilds", "scratchFallbacks",
+                                    "shardsProbed", "catalogReuses", "targetReuses"), 0))
+    report = {}
+    token = _read_profile.set((stages, counts))
+    started = time.perf_counter_ns()
+    try:
+        yield report
+    finally:
+        _read_profile.reset(token)
+        elapsed = time.perf_counter_ns() - started
+        stages["other"] = elapsed - sum(stages.values())
+        report.update(elapsedMs=round(elapsed / 1e6, 3), counts=dict(counts),
+                      stagesMs={key: round(ns / 1e6, 3) for key, ns in stages.items()})
+
+
+def read_stage(name):
+    def decorate(function):
+        @wraps(function)
+        def measured(*args, **kwargs):
+            profile = _read_profile.get()
+            if profile is None:
+                return function(*args, **kwargs)
+            stages, _ = profile
+            previous = sum(stages.values())
+            started = time.perf_counter_ns()
+            try:
+                return function(*args, **kwargs)
+            finally:
+                nested = sum(stages.values()) - previous
+                stages[name] += time.perf_counter_ns() - started - nested
+        return measured
+    return decorate
+
+
+def count_read(name):
+    if (profile := _read_profile.get()) is not None:
+        profile[1][name] += 1
 
 
 class WeChatDirectError(RuntimeError):
@@ -1697,10 +1747,12 @@ class DirectWeChatReader:
         if prepared is None:
             if deadline is not None:
                 raise TimeoutError("realtime_snapshot_cache_unavailable")
+            count_read("scratchFallbacks")
             prepared = self._prepare_scratch_snapshot(source)
         self._prepared[source] = prepared
         return prepared
 
+    @read_stage("cache")
     def _prepare_cached(self, source: Path) -> Path | None:
         """Refresh the persistent snapshot of an encrypted source.
 
@@ -1795,6 +1847,7 @@ class DirectWeChatReader:
                 if outcome.needs_check and not deferred and not entry.quick_check():
                     return None
                 entry.commit(outcome, check_pending=deferred)
+                count_read("cacheRebuilds" if outcome.rebuilt else "cacheHits")
                 return entry.plain
             except (
                 OSError,
@@ -1812,6 +1865,7 @@ class DirectWeChatReader:
             "local database changed throughout bounded snapshot retries"
         )
 
+    @read_stage("fallback")
     def _prepare_scratch_snapshot(self, source: Path) -> Path:
         wal = source.with_name(source.name + "-wal")
         relative = source.relative_to(self._storage).as_posix()
@@ -1996,6 +2050,15 @@ class DirectWeChatReader:
         )
         return result
 
+    def contact_directory_version(self) -> tuple:
+        """Identity and source versions for reusing labels within one paged read."""
+        return (self.account_identity_commitment, self._storage, tuple(
+            (path, _file_signature(path), _file_signature(path.with_name(path.name + "-wal")))
+            for path in self._database_files()
+            if path.name.casefold() in {"contact.db", "session.db"}
+        ))
+
+    @read_stage("shardProbe")
     def _message_sources_for_table(self, table: str) -> tuple[Path, ...]:
         cached = self._message_table_sources_cache.get(table)
         if cached is not None:
@@ -2009,9 +2072,15 @@ class DirectWeChatReader:
                 )
                 for source in candidates
             }
-            selected: list[Path] = []
+            # Across pages reuse only the verified table locations, never an open
+            # snapshot. Include non-matching shards: the table can appear there.
+            catalog = getattr(self, "_context_catalog", None)
+            previous = catalog.get(table) if catalog is not None else None
+            reuse = previous is not None and previous[0] == before
+            selected: list[Path] = list(previous[1]) if reuse else []
             probe_pages: dict[Path, int] = {}
-            for source in candidates:
+            for source in (() if reuse else candidates):
+                count_read("shardsProbed")
                 exists, pages_read = _sqlite_schema_contains_table(
                     source,
                     table,
@@ -2031,9 +2100,13 @@ class DirectWeChatReader:
             if candidates == after_candidates and before == after:
                 if not candidates:
                     raise DirectSchemaError("message_database_unavailable")
+                if reuse:
+                    count_read("catalogReuses")
                 result = tuple(selected)
                 self._message_schema_probe_pages.update(probe_pages)
                 self._message_table_sources_cache[table] = result
+                if catalog is not None:
+                    catalog[table] = (before, result)
                 return result
         raise SnapshotCopyError(
             "message shards changed throughout bounded catalog retries"
@@ -3945,6 +4018,7 @@ class DirectWeChatReader:
             raise DirectSchemaError("voice locator no longer resolves to a BLOB")
         return bytes(row["voice_data"])
 
+    @read_stage("mediaBinding")
     def _media_entries(
         self,
         row: sqlite3.Row,
@@ -4457,6 +4531,7 @@ class DirectWeChatReader:
         )
         return messages.get(normalized_id)
 
+    @read_stage("readFilter")
     def fetch_messages(
         self,
         session_native_id: str,
@@ -4489,6 +4564,13 @@ class DirectWeChatReader:
             ):
                 raise ValueError("message_page_cursor_invalid")
             before_key = tuple(before_key)
+        # Only chronological pages have a monotone time boundary. Keep the
+        # entire boundary second for the full key comparison below, and keep
+        # the original end_s for watermarks, incremental reads and exact IDs.
+        upper_s = end_s
+        if (before_key is not None and around_s is None and since_sort_seq is None
+                and before_key[0] and 0 <= before_key[1] < end_s):
+            upper_s = before_key[1]
         table = (
             "Msg_"
             + hashlib.md5(
@@ -4601,7 +4683,7 @@ class DirectWeChatReader:
                     predicates.append(
                         (
                             "create_time >= ? AND create_time <= ?",
-                            [int(since_s), int(end_s)],
+                            [int(since_s), int(upper_s)],
                             sort_index,
                         )
                     )
@@ -4609,7 +4691,7 @@ class DirectWeChatReader:
                     predicates.append(
                         (
                             "create_time >= ? AND create_time <= ?",
-                            [int(since_s), int(end_s)],
+                            [int(since_s), int(upper_s)],
                             time_index,
                         )
                     )
@@ -4617,7 +4699,7 @@ class DirectWeChatReader:
                 predicates.append(
                     (
                         "(create_time <= ? OR create_time IS NULL)",
-                        [int(end_s)],
+                        [int(upper_s)],
                         None,
                     )
                 )

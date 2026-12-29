@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -121,6 +122,7 @@ def native(settings):
     h.importlib.import_module = modules.__getitem__
     return module
 h.native_module = native
+print("ready", flush=True)
 h._image_download_worker()
 '''
 
@@ -172,10 +174,19 @@ class ImageWorkerTests(unittest.TestCase):
 
     def test_timeout_continues_safely_and_concurrent_callers_share_download(self):
         (self.root / "mode").write_text("hang")
+        # Exercise timeout *during* the download. Importing Python/Pillow alone
+        # can consume the 350 ms budget before the fake service even starts.
+        worker = self.enterContext(self.spawn(
+            [sys.executable, "-c", SYNTHETIC_WORKER], cwd=Path(cli.__file__).parent,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
+        ))
+        self.assertEqual(worker.stdout.readline().strip(), b"ready")
         result = self.case.index.with_suffix(".download.json")
         result.parent.mkdir(parents=True)
         result.write_text(json.dumps({"pending": False, "receipt": {"reason": "previous_failure"}}))
-        with patch.object(cache.helper.subprocess, "Popen", side_effect=self.launch), ThreadPoolExecutor(2) as pool:
+        with (patch.object(self, "spawn", return_value=worker),
+              patch.object(cache.helper.subprocess, "Popen", side_effect=self.launch),
+              ThreadPoolExecutor(2) as pool):
             started = time.monotonic()
             results = list(pool.map(lambda _: self.run_download(0.35), range(2)))
             self.assertLess(time.monotonic() - started, 0.65)

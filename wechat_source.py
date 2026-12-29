@@ -4608,6 +4608,7 @@ class DirectWeChatReader:
             status_expr = "status" if "status" in columns else "NULL"
             origin_expr = "origin_source" if "origin_source" in columns else "NULL"
             predicates: list[tuple[str, list[Any], str | None]] = []
+            time_order = "(create_time IS NOT NULL) DESC, coalesce(create_time, -1) DESC"
             if since_s is not None and since_sort_seq is not None:
                 sort_index = self._index_with_leading_columns(
                     connection, table, ("sort_seq",)
@@ -4688,6 +4689,10 @@ class DirectWeChatReader:
                         )
                     )
                 else:
+                    # Both bounds exclude NULL. Let the index stream seconds
+                    # newest first, leaving only ties within each second to sort.
+                    if limit is not None and around_s is None:
+                        time_order = "create_time DESC"
                     predicates.append(
                         (
                             "create_time >= ? AND create_time <= ?",
@@ -4705,8 +4710,7 @@ class DirectWeChatReader:
                 )
             for where, params, index_name in predicates:
                 order_by = (
-                    " ORDER BY (create_time IS NOT NULL) DESC, "
-                    "coalesce(create_time, -1) DESC, coalesce(sort_seq, -1) DESC, "
+                    f" ORDER BY {time_order}, coalesce(sort_seq, -1) DESC, "
                     "CASE WHEN server_id IS NOT NULL AND CAST(server_id AS TEXT) != '0' "
                     "THEN 'server' WHEN local_id IS NOT NULL AND CAST(local_id AS TEXT) != '0' "
                     "THEN 'local' ELSE 'row' END COLLATE BINARY DESC, "

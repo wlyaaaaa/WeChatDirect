@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 import wechat_cli
-from wechat_source import DirectWeChatReader, read_timings
+from wechat_source import DirectWeChatReader, MESSAGE_FETCH_PAGE_SIZE, read_timings
 
 
 SESSION_ID = "wxid-synthetic-contact"
@@ -153,6 +153,43 @@ def _public_identity(message: dict[str, object]) -> tuple[str, str] | None:
 
 
 class ContextPagingTests(unittest.TestCase):
+    def test_indexed_window_streams_first_batch_in_full_legacy_order(self):
+        source = SyntheticReader([[
+            _message_row(local_id=i if i % 11 else 0, server_id=i if i % 5 else 0,
+                         create_time=i // 600 if i % 71 else None,
+                         sort_seq=i % 3 if i % 7 else None, content=str(i))
+            for i in range(50_000)
+        ]])
+        self.addCleanup(source.close)
+        db = source.shards[0][1]
+        queries = []
+        db.set_trace_callback(queries.append)
+        source.reader.fetch_messages(SESSION_ID, since_s=0, end_s=83, limit=3)
+        db.set_trace_callback(None)
+        sql = next(q for q in queries if "AS _rowid" in q and "ORDER BY" in q)
+        legacy = sql.replace("ORDER BY create_time DESC,",
+                             "ORDER BY (create_time IS NOT NULL) DESC, coalesce(create_time, -1) DESC,")
+
+        # Compare SQLite work, independent of machine load and clock resolution.
+        def first_batch_steps(query):
+            steps = 0
+            def tick():
+                nonlocal steps
+                steps += 1
+                return 0
+            db.set_progress_handler(tick, 1000)
+            try:
+                with closing(db.execute(query)) as cursor:
+                    self.assertEqual(len(cursor.fetchmany(MESSAGE_FETCH_PAGE_SIZE)), MESSAGE_FETCH_PAGE_SIZE)
+            finally:
+                db.set_progress_handler(None, 0)
+            return steps
+
+        self.assertLess(first_batch_steps(sql) * 10, first_batch_steps(legacy))
+        actual = [r["_rowid"] for r in db.execute(sql)]
+        self.assertEqual(len(actual), sum(i % 71 != 0 for i in range(50_000)))
+        self.assertEqual(actual, [r["_rowid"] for r in db.execute(legacy)])
+
     def test_every_boundary_against_unsliced_merge_with_ties_and_untimed_rows(self):
         rows = [_message_row(local_id=i if i % 11 else 0, server_id=i if i % 5 else 0,
                              create_time=i // 7 if i > 4 else None, sort_seq=i % 2,

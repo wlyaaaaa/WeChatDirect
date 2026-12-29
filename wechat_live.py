@@ -1,7 +1,7 @@
 """Small offline project results from archives and local read-only snapshots."""
 from collections import Counter
 from datetime import datetime
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, suppress
 import hashlib
 import io
 import json
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 from types import SimpleNamespace
 
 
@@ -21,6 +22,35 @@ def stamp(value):
     return datetime.fromtimestamp(value, LOCAL_TIMEZONE).isoformat()
 
 
+def _count_timer(output):
+    # The runner discards both streams and can kill the process mid-shard.
+    # Close each update promptly and retain the first attempt across its retry.
+    path = output.with_suffix(".timings.jsonl")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            path.replace(output.with_suffix(".previous.timings.jsonl"))
+    except OSError:
+        return lambda *args: None
+
+    current = None
+    started = time.perf_counter()
+
+    def step(stage=None, slot=None, shard=None):
+        nonlocal current, started
+        now = time.perf_counter()
+        previous, elapsed = current, round((now - started) * 1000, 3)
+        current = dict(stage=stage, slot=slot, shard=shard) if stage else None
+        started = now
+        with suppress(OSError), path.open("a", encoding="ascii") as stream:
+            if previous:
+                print(json.dumps(dict(previous, elapsedMs=elapsed)), file=stream)
+            if current:
+                print(json.dumps(dict(current, stage=stage + ".start", elapsedMs=0)), file=stream)
+
+    return step
+
+
 def write_local_message_count(output, path_for_read=Path):
     """Count both bound accounts for the existing night's isolated subprocess."""
     from wechat_cli import (ACCOUNT_LABELS, LOCAL_TIMEZONE, ProductError,
@@ -30,16 +60,20 @@ def write_local_message_count(output, path_for_read=Path):
 
     if os.environ.get("AGENTS_BACKGROUND_AUTOMATION") != "1":
         _check_personal_access()
+    step = _count_timer(output)
+    step("config")
     # The night check runs in its own process and does not keep decrypted copies.
     os.environ["WECHAT_DIRECT_CACHE"] = "0"
     config = _read_config(path_for_read(_resolve_config_path(None)))
     cutoff = int(datetime.now(LOCAL_TIMEZONE).timestamp())
     counts = {}
     for label in ACCOUNT_LABELS:
+        step("account", label)
         account = _account_config(config, label)
         account["config_path"] = str(path_for_read(account["config_path"]))
         account["local_state_path"] = str(path_for_read(account["local_state_path"]))
         with _reader(account, cutoff) as reader:
+            step("discover", label)
             chat = reader._message_database_sources()
             if not chat:
                 raise ProductError("wechat_local_message_shards_missing")
@@ -47,7 +81,11 @@ def write_local_message_count(output, path_for_read=Path):
                         and re.fullmatch(r"biz_message_\d+\.db", path.name, re.I)]
             rows = tables = 0
             for shard in (*chat, *business):
+                kind = "business" if shard.name.lower().startswith("biz_") else "chat"
+                number = int(shard.stem.rsplit("_", 1)[1])
+                step(kind + ".open", label, number)
                 db = reader._open(shard)
+                step(kind + ".count", label, number)
                 for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'Msg_*'"):
                     if re.fullmatch(r"Msg_[0-9a-f]{32}", name):
                         rows += db.execute(f"SELECT COUNT(*) FROM {_quote_identifier(name)}").fetchone()[0]
@@ -55,11 +93,14 @@ def write_local_message_count(output, path_for_read=Path):
             if not tables:
                 raise ProductError("wechat_local_message_tables_missing")
             counts[label] = rows
+            step("close", label)
+    step("write")
     # This output has one writer under the night runner lock. An interrupted
     # previous attempt may have left the atomic writer's disposable staging file.
     output.with_name(output.name + ".incomplete").unlink(missing_ok=True)
     _write_json_atomic(output, dict(v=1, at=datetime.now(LOCAL_TIMEZONE).isoformat(),
         messages=dict(counts, total=sum(counts.values()))))
+    step()
 
 
 def fingerprint(root):

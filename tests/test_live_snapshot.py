@@ -3,14 +3,61 @@ from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import test_completion_reliability as fixture
 from test_archive_reliability import SyntheticContactReader
 import wechat_live as live
 import wechat_cli as cli
 class LiveSnapshotTests(unittest.TestCase):
+    def test_count_timings_keep_interrupted_shard_across_retry_without_content(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        table = "Msg_" + "a" * 32
+        db.execute(f"CREATE TABLE {table}(message_content TEXT)")
+        db.execute(f"INSERT INTO {table} VALUES ('private-body')")
+        db.execute("CREATE TABLE Msg_other(message_content TEXT)")
+        db.execute("INSERT INTO Msg_other VALUES ('ignore')")
+        folder = Path("private-name/message")
+        chat, business = folder / "message_7.db", folder / "biz_message_7.db"
+        reader = MagicMock()
+        reader.__enter__.return_value = reader
+        reader._message_database_sources.return_value = [chat]
+        reader._database_files.return_value = [chat, business]
+        reader._open.side_effect = [db, db, TimeoutError, db, db, db, db]
+        config = {slot: dict(config_path="private-name", local_state_path="private-path")
+                  for slot in cli.ACCOUNT_LABELS}
+        with (tempfile.TemporaryDirectory() as td, patch.dict(os.environ),
+              patch.object(cli, "_read_config", return_value=config),
+              patch.object(cli, "_reader", return_value=reader)):
+            output = Path(td) / "wechat-count.json"
+            trace = output.with_suffix(".timings.jsonl")
+            with self.assertRaises(TimeoutError):
+                live.write_local_message_count(output)
+            self.assertFalse(output.exists())
+            first = trace.read_bytes()
+            self.assertEqual(json.loads(first.splitlines()[-1]),
+                             dict(stage="chat.open.start", slot="secondary", shard=7, elapsedMs=0))
+            live.write_local_message_count(output)
+            self.assertEqual(first, output.with_suffix(".previous.timings.jsonl").read_bytes())
+            counts = live.load(output)
+            self.assertEqual(set(counts), {"v", "at", "messages"})
+            self.assertEqual(counts["messages"], dict(primary=2, secondary=2, total=4))
+            events = [json.loads(line) for line in trace.read_bytes().splitlines()]
+            self.assertEqual([e["stage"] for e in events if e["slot"] == "primary" and e["shard"] == 7],
+                             [f"{kind}.{operation}{suffix}" for kind in ("chat", "business")
+                              for operation in ("open", "count") for suffix in (".start", "")])
+            for line in (first + trace.read_bytes()).splitlines():
+                event = json.loads(line)
+                self.assertEqual(set(event), {"stage", "slot", "shard", "elapsedMs"})
+                self.assertIn(event["slot"], (None, "primary", "secondary"))
+                self.assertIn(event["shard"], (None, 7))
+                self.assertGreaterEqual(event["elapsedMs"], 0)
+                self.assertNotIn(b"private", line)
+                self.assertNotIn(table.encode(), line)
+
     def test_archive_completion_time_is_separate_from_snapshot_time(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

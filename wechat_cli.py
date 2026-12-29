@@ -1241,11 +1241,12 @@ def _keyword_matches(scanned, contains):
 
 
 def _context_result_raw(
-    args: argparse.Namespace, *, part_cursor: Mapping[str, Any] | None = None
+    args: argparse.Namespace, *, part_cursor: Mapping[str, Any] | None = None,
+    max_return: int = MAX_RETURN_MESSAGES,
 ) -> dict[str, Any]:
     if not 1 <= int(args.scan_limit) <= MAX_SCAN_MESSAGES:
         raise ProductError("scan_limit_invalid")
-    if not 1 <= int(args.return_limit) <= MAX_RETURN_MESSAGES:
+    if not 1 <= int(args.return_limit) <= max_return:
         raise ProductError("return_limit_invalid")
     if int(args.lookback_days) < 0:
         raise ProductError("lookback_days_invalid")
@@ -1792,6 +1793,151 @@ def command_context(args: argparse.Namespace) -> int:
             if message.get("createTime") is not None else None
         )
     sys.stdout.buffer.write(_canonical_bytes(result))
+    return 0
+
+
+_TIMELINE_NEARBY_SECONDS = 600
+_TIMELINE_CLUES = (
+    ("取消", r"取消|作废|不[去来约办见]了|不用来了|先算了|改天再约|先不约"),
+    ("改动", r"改[到了成为在期约价]|换[到成在]|[改换](?:一下|个)?(?:时间|地址|地点|地方|价格)|"
+             r"推迟|延期|延后|提前|顺延|调整[到为]|变更|涨到|降到|挪到|推到"),
+    ("确认", r"就这[么样][定办]|说定了|敲定|最[终后]定|一言为定|按这个|定下来|确认|准时到|不见不散"),
+    ("约定", r"约[定好在了个到的]|定[在于好]|见面|碰头|集合|开会|面谈|报价|价格|价钱|费用|地址|地点|位置分享|几点|"
+             r"(?:星期|周|礼拜)[一二三四五六日天]|[今明后]天|[零一二两三四五六七八九十\d]{1,3}点|"
+             r"\d{1,2}[:：]\d{2}|[一二两三四五六七八九十百千万\d]\s*[元块]|[￥¥]\s*\d"),
+    ("答复", r"^\s*(?:好[的啊呀嘞]?|行|可以|没问题|收到|同意|OK|确定)[\s。！!，,~～]*$"),
+)
+
+
+def _timeline_summary(events, media, gaps):
+    if not events:
+        return "本次扫描未找到匹配的约定线索。" + ("读取有缺口。" if gaps else "")
+    lines = []
+    labels = {"voice": "语音", "image": "图片", "file": "文件", "app": "应用消息"}
+    for i, event in enumerate(events):
+        if len(events) > 6 and 0 < i < len(events) - 5:
+            if i == 1:
+                lines.append(f"中间另有 {len(events) - 6} 条，见 changes")
+            continue
+        stage = "最初" if i == 0 else "最新" if i == len(events) - 1 else "后续"
+        body = " ".join((event.get("content") or f"[{labels.get(event['type'], '缺少正文')}]").split())
+        preview = body[:72] + ("…" if len(body) > 72 else "")
+        reply = (event.get("quote") or {}).get("platformMessageId")
+        source = f" 回复 #{reply}" if reply else ""
+        if event.get("voiceTranscription"):
+            source += " 语音转写"
+        lines.append(f"{stage} {event['time']} {event['sender']['displayName']}{source}「{preview}」")
+    note = f"另见 {len(media)} 条媒体线索。" if media else ""
+    if gaps:
+        note += "读取有缺口。"
+    return "窗口内线索（北京时间），请核对是否同一件事。\n" + "\n→ ".join(lines) + ("\n" + note if note else "")
+
+
+def _timeline_selection(context, keyword, gaps):
+    rows = context["messages"]
+    window = context["requestedWindow"]
+    # Only native server IDs link replies. Never join on local IDs or quoted text.
+    servers = {m["serverId"]: i for i, m in enumerate(rows) if m.get("serverId") not in (None, "0")}
+    targets = {m["serverId"]: m for m in context["quotedMessages"]}
+    links = [[] for _ in rows]
+    clues, selected = {}, {}
+    wanted = keyword.casefold() if keyword else None
+    for i, m in enumerate(rows):
+        text = m.get("content") or ""
+        if m.get("contentGap"):
+            gaps.append({"kind": m["contentGap"], "message": m["nativeId"]})
+        if m["type"] == "voice" and not m.get("voiceTranscription"):
+            gaps.append({"kind": "voice_transcript_missing", "message": m["nativeId"]})
+        target = (m.get("quote") or {}).get("platformMessageId")
+        if target in servers:
+            links[i].append(servers[target])
+            links[servers[target]].append(i)
+        elif target in targets:
+            stamp = targets[target]["createTime"]
+            outside = not window["sinceS"] <= stamp <= window["untilS"]
+            gaps.append({"kind": "quote_outside_window" if outside else "quote_outside_limit",
+                         "message": m["nativeId"], "targetServerId": target})
+        if m.get("isSystem"):
+            continue
+        clues[i] = next((label for label, pattern in _TIMELINE_CLUES if re.search(pattern, text, re.I)), None)
+        if wanted:
+            if wanted in text.casefold():
+                selected[i] = "keyword"
+        elif clues[i] and clues[i] != "答复":
+            selected[i] = "clue"
+
+    def expand_replies(stack):
+        while stack:
+            for neighbor in links[stack.pop()]:
+                if neighbor not in selected:
+                    selected[neighbor] = "quote"
+                    stack.append(neighbor)
+
+    expand_replies(list(selected))
+    # Without a native reply, short answers are only candidates near another clue.
+    previous = None
+    for i, m in enumerate(rows):
+        if (i not in selected and previous is not None and clues.get(i)
+                and not m.get("quote") and not m.get("quoteGap")):
+            if clues[i] in ("改动", "取消", "确认") or m["createTime"] - previous <= _TIMELINE_NEARBY_SECONDS:
+                selected[i] = "follow_up"
+                expand_replies([i])
+        if i in selected:
+            previous = m["createTime"]
+    return selected, clues
+
+
+def _commitment_timeline(context, keyword):
+    rows = context["messages"]
+    coverage = dict(context["coverage"])
+    gaps = list(context["gaps"])
+    if coverage["hasMore"]:
+        gaps.append({"kind": "window_truncated", "reason": "limit"})
+    if not rows:
+        gaps.append({"kind": "empty_window"})
+    last = _known_session_timestamp(context["contact"].get("lastTimestamp"))
+    if last and last > context["requestedWindow"]["untilS"]:
+        gaps.append({"kind": "newer_messages_outside_window", "latestKnownMessageTimeS": last})
+
+    selected, clues = _timeline_selection(context, keyword, gaps)
+    events, media = [], []
+    for i, m in enumerate(rows):
+        attachment = m["type"] in ("image", "voice", "file") or any(
+            entry.get("kind") == "file" for entry in m.get("media_manifest") or [])
+        if i not in selected and not attachment:
+            continue
+        item = {**m, "time": _paced_moment(m["createTime"])}
+        if i in selected:
+            item.update(basis=selected[i], clue=clues.get(i) or ("引用" if selected[i] == "quote" else "关键词"))
+            events.append(item)
+        else:
+            nearest = min(selected, key=lambda j: abs(rows[j]["createTime"] - m["createTime"]), default=None)
+            if nearest is None or abs(rows[nearest]["createTime"] - m["createTime"]) > _TIMELINE_NEARBY_SECONDS:
+                continue
+            item.update(basis="nearby", relatedTo=rows[nearest]["nativeId"])
+        if attachment:
+            media.append(item)
+            if not m.get("media_manifest"):
+                gaps.append({"kind": "media_reference_missing", "message": m["nativeId"]})
+
+    coverage["returnedAllScanned"] = len(events) + sum(m["basis"] == "nearby" for m in media) == len(rows)
+    return {
+        **{key: context[key] for key in ("account", "accountIdentityCommitment", "contact", "requestedWindow",
+                                         "sourceSnapshotCutoffS", "scannedMessages", "continuation", "availableHistoryHint")},
+        "status": "partial" if gaps else "success", "coverage": coverage, "keyword": keyword,
+        "initial": events[0] if events else None, "changes": events[1:],
+        "latest": events[-1] if events else None, "linked_media": media,
+        "gaps": gaps, "summary": _timeline_summary(events, media, gaps),
+    }
+
+
+def command_commitment_timeline(args: argparse.Namespace) -> int:
+    # Keep the whole bounded scan together. A keyword-centered context slice loses distant replies.
+    if args.keyword is not None and not args.keyword.strip():
+        raise ProductError("cli_arguments_invalid")
+    args.return_limit = args.scan_limit
+    context = _context_result_raw(args, max_return=MAX_SCAN_MESSAGES)
+    sys.stdout.buffer.write(_canonical_bytes(_commitment_timeline(context, args.keyword)))
     return 0
 
 
@@ -5785,7 +5931,7 @@ def _add_helper_commands(commands):
             command.add_argument("--limit", type=int, default=40)
 
 
-def _add_context_arguments(command: argparse.ArgumentParser, *, reading: bool = False) -> None:
+def _add_chat_window_arguments(command: argparse.ArgumentParser, *, reading: bool) -> None:
     _add_config_argument(command)
     command.add_argument("--account", choices=("auto", *ACCOUNT_LABELS), default="auto")
     command.add_argument("--contact", required=True)
@@ -5797,6 +5943,10 @@ def _add_context_arguments(command: argparse.ArgumentParser, *, reading: bool = 
         "--until", help="inclusive ISO date/time; fixed across continuation pages"
         + ("; YYYY-MM-DD includes the entire Beijing date" if reading else "")
     )
+
+
+def _add_context_arguments(command: argparse.ArgumentParser, *, reading: bool = False) -> None:
+    _add_chat_window_arguments(command, reading=reading)
     command.add_argument(
         "--around",
         help="select messages nearest this ISO date/time within the requested window",
@@ -5885,6 +6035,13 @@ def parser() -> argparse.ArgumentParser:
     context.add_argument("--timings", action="store_true",
                          help="write read stage timings and cache counts as JSON to stderr")
     context.set_defaults(handler=command_context)
+
+    timeline = commands.add_parser("commitment-timeline", help="trace agreement clues and quoted replies in one local chat")
+    _add_chat_window_arguments(timeline, reading=True)
+    timeline.add_argument("--limit", dest="scan_limit", type=int, default=120,
+                          help="most recent messages to scan in the window, 1-500 (default: 120)")
+    timeline.add_argument("--keyword", help="anchor on this text, retaining quoted replies and follow-up clues")
+    timeline.set_defaults(handler=command_commitment_timeline, lookback_days=7, around=None, contains=None)
 
     changes = commands.add_parser(
         "changes",

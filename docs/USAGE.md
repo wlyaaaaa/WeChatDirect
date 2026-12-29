@@ -134,6 +134,20 @@ wechat-direct context --account primary --contact "<contact-or-group>" --around 
 
 `context` 同时传 `--around` 和 `--contains` 时，按离目标时刻由近到远扫描，最多查 `--scan-limit` 条。每次返回第一处命中所在的一页，最多 `--return-limit` 条，按时间顺序显示。若有后续页，沿用返回的游标继续读。
 
+### `commitment-timeline` 追查约定怎么改了
+
+```powershell
+wechat-direct commitment-timeline --account auto --contact "<联系人或群>" --keyword "看场地"
+wechat-direct commitment-timeline --account primary --contact "<群名>" --chat-type group --since 2026-10-12 --until 2026-10-14 --limit 300
+```
+
+只读一个聊天，账号、称呼、`--chat-type`、北京时间起止和日期整天的规则沿用 `context`。默认从截止时间回看 7 天，`--limit` 限制扫描最近多少条原消息（默认 120，范围 1–500），结果按原生顺序从早到晚列出。不操作微信前台、不建索引、不启动服务或下载附件。
+
+- 省略 `--keyword` 时按时间、地点、价格、改期、确认和取消等常见说法找线索。指定后用不区分大小写的原文子串定位。两种查法都会按原生消息 ID 向前和向后串起扫描段内的引用，保留不重复关键词的回复。未引用的改动、确认和取消也会列作后续候选，短答和普通约定线索只在前一条线索后 10 分钟内补入。
+- `summary` 是中文摘要。`initial` 是首条线索，`changes` 收录此后各条，`latest` 是最后一条线索。每条保留 `time`、`sender`、`nativeId`、原文和已有的 `quote`。先看 `basis` 区分关键词、常见说法、引用和推测关联，再核对原话。疑问、否定和不同话题可能命中，不能直接把最后一条当成双方定论。
+- `linked_media` 保留同消息媒体引用。除直接命中和引用链内的媒体外，前后 10 分钟的语音、图片、文件按时间邻近列出（`basis=nearby`，`relatedTo` 指向最近线索）。已有微信语音转写随 `content` 和 `voiceTranscription` 返回，尚未逐字核听。图片和文件的内容仍要实际查看。
+- `gaps` 列出扫描段内的正文、引用、转写、媒体和时间范围缺口。没有命中时首尾均为 `null`，只代表本次扫描结果。`coverage.hasMore=true` 表示窗口内还有更早消息，可调大 `--limit`、缩小时间窗或按 `continuation` 用 `context` 续读。窗口外的引用目标只提示缺口。
+
 ### 称呼表
 
 微信备注、昵称或群名里找不到本人常用的称呼时，AI 先跟本人确认对应的私聊或群，再用 `alias add` 记下来；以后直接用这个称呼。登记时的 `--contact` 可以填完整名称或原生 ID，仍有歧义时会返回 `needs_choice`，找不到时返回 `contact_not_found`，由 AI 用确认后的原生 ID 重试。登记目标时不会用旧称呼去解析新称呼。

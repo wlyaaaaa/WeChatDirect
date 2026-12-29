@@ -59,7 +59,13 @@ def match_page(reader, chat, scanned, contacts, query, normalize):
     if group and query["me"]:
         for native, member in contacts.items():
             if member.get("sessionType") == "group_member" and reader._is_self_username(native):
-                aliases.update(normalize(word) for word in (native, member.get("nickname"), member.get("alias")) if word)
+                aliases.add(normalize(native))
+                if not member.get("labelGap"):
+                    aliases.update(normalize(member.get(key)) for key in ("nickname", "alias", "remark", "displayName")
+                                   if member.get(key))
+    mentions = [re.compile(r"(?<![a-z0-9._%+-])@" + re.escape(alias)
+                           + (r"(?![a-z0-9_])" if re.search(r"[a-z0-9_]$", alias) else ""))
+                for alias in aliases if alias]
     by_server = {str(m["serverId"]): m for m in scanned if m.get("serverId") not in (None, 0, "0")}
     hits, gaps = [], {"unknownSender": 0, "unknownQuote": 0, "unverifiedAtText": 0}
     for message in scanned:
@@ -81,7 +87,7 @@ def match_page(reader, chat, scanned, contacts, query, normalize):
                 reasons.append("native_at_self")
             elif group and facts["atSelf"] is None and "@" in text:
                 gaps["unverifiedAtText"] += 1
-                if any(re.search(r"(?<![a-z0-9._%+-])@" + re.escape(alias) + r"(?!\w)", text) for alias in aliases):
+                if any(pattern.search(text) for pattern in mentions):
                     reasons.append("at_text_clue")
             if facts["quoteRole"] == "self":
                 reasons.append("quoted_self")

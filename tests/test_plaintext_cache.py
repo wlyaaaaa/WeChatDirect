@@ -563,6 +563,26 @@ class ReaderCacheTests(unittest.TestCase):
         (path,) = self.cache_root.rglob("metadata.json")
         return json.loads(path.read_text("utf-8"))
 
+    def test_search_catalog_uses_clean_snapshot_until_wal_changes(self):
+        self.publish(checkpoint="TRUNCATE")
+        self.read_cached()
+        def append_wal():
+            stamp = self.source.path.stat().st_mtime_ns
+            self.publish(inserts=1)
+            os.utime(self.source.path, ns=(stamp, stamp))  # only the WAL changed
+        with self.reader() as reader:
+            args = self.source.path, _file_signature(self.source.path), frozenset({"items"})
+            with mock.patch("wechat_source.derive_page_key", side_effect=AssertionError):
+                self.assertEqual(reader._cached_search_tables(*args), {"items"})
+            append_wal()
+            self.assertIsNone(reader._cached_search_tables(*args))
+            reader.include_media = False
+            reader._prepare(self.source.path)
+        with self.reader() as reader:
+            self.assertEqual(reader._cached_search_tables(*args), {"items"})
+            append_wal()
+            self.assertIsNone(reader._cached_search_tables(*args))
+
     def test_cached_snapshots_track_wal_checkpoints_and_restarts(self):
         rebuild = mock.patch.object(
             PlaintextCacheEntry,

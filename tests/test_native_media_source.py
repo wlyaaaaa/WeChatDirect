@@ -57,6 +57,24 @@ class NativeMediaSourceTests(unittest.TestCase):
         self.reader._named_databases = lambda name: [self.paths[name]] if name in self.paths else []
         self.reader._open = lambda path: self.connections[path]
 
+    def test_favorite_requires_order_membership_and_explicit_remote_read(self):
+        self.emoticon.execute("CREATE TABLE kFavEmoticonOrderTable(md5 TEXT)")
+        self.emoticon.execute("ALTER TABLE kNonStoreEmoticonTable ADD COLUMN caption TEXT")
+        url = "https://emoji.qpic.cn/example"
+        self.emoticon.execute("INSERT INTO kNonStoreEmoticonTable VALUES (?,NULL,?,'点头')", (self.md5, url))
+        with patch("wechat_media.fetch_emoji_media", return_value=LocalMedia(
+                self.png, "emoji.png", "image/png", "original", "remote")) as fetch:
+            with self.assertRaises(MediaNotOpenableError):
+                self.reader.open_favorite(self.md5, allow_remote=True)
+            self.emoticon.executemany("INSERT INTO kFavEmoticonOrderTable VALUES (?)", [("f"*32,), (self.md5,)])
+            page = self.reader.list_favorites(1, 1)
+            self.assertEqual((page["total"], page["items"][0]["caption"]), (2, "点头"))
+            with self.assertRaises(MediaNotOpenableError):
+                self.reader.open_favorite(self.md5)
+            fetch.assert_not_called()
+            self.assertEqual(self.reader.open_favorite(self.md5, allow_remote=True).payload, self.png)
+            fetch.assert_called_once_with(emoji_md5=self.md5, native_url=url)
+
     def locator(self, kind, local_id=1, server_id=101):
         return self.reader._make_locator({
             "record": "native_media", "kind": kind,

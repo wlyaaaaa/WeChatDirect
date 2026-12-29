@@ -833,6 +833,12 @@ def _file_signature(path: Path) -> tuple[int, int, int, int] | None:
     return stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino
 
 
+def _wal_digest(wal):
+    # An open WAL may be rewritten in place without updating its timestamp.
+    with open_source_read(wal) as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def _sqlite_schema_message_tables_once(
     source: Path,
     master_hex: str,
@@ -1585,6 +1591,18 @@ def _message_content_projection(
     return content, payload_texts, compressed_gap
 
 
+def _message_body(row, kind):
+    content, payloads, gap = _message_content_projection(row, kind)
+    if content is None and kind == 48:
+        content = "位置分享（地点信息不可用）"
+    if content is not None or kind in {3, 34, 43, 47}:
+        gap = None
+    elif not gap:
+        gap = ("call_status_unavailable" if kind == 50 else
+               "message_type_unsupported" if kind not in _TYPE_NAMES else "message_content_unparsed")
+    return content, payloads, gap
+
+
 def _quote_identities(value: object, message_type: int | None = 49) -> set[str] | None:
     """None means a reply with no usable target. Nested forwards are not replies."""
 
@@ -1828,7 +1846,13 @@ class DirectWeChatReader:
                         plaintext_header=False,
                         deadline=deadline,
                     )
+                wal_digest = None
+                if (deadline is None and before[1] and before[1][0] and not self.include_media
+                        and source.name.startswith("message_")):
+                    wal_digest = _wal_digest(wal)
                 outcome = entry.refresh(codec, source, wal, before[0], **({"deadline": deadline} if deadline is not None else {}))
+                if wal_digest and outcome.metadata["walPages"] and wal_digest == _wal_digest(wal):
+                    outcome.metadata["searchWalDigest"] = wal_digest
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError("realtime_snapshot_deadline")
                 if before != (self._signature(source), self._signature(wal)):
@@ -2058,10 +2082,47 @@ class DirectWeChatReader:
         self.include_media = False
         tables = frozenset(map(_message_table_name, sessions))
         if tables:
-            self._locate_message_tables(tables)
+            self._locate_message_tables(tables, search=True)
+
+    def _cached_search_tables(self, source, signature, tables):
+        root = getattr(self, "_plaintext_cache_root", None)
+        if not root or not signature:
+            return None
+        entry = PlaintextCacheEntry(root, self.account_identity_commitment,
+                                    source.relative_to(self._storage).as_posix())
+        try:
+            if not entry.plain.is_file() or not entry.acquire(timeout=0):
+                return None
+            with open_source_read(source) as stream:
+                salt = stream.read(16)
+            codec = EncryptedPageCodec(master_hex=self._master_hex, salt=salt)
+            metadata = entry.read_metadata()
+            state = entry._usable_state(metadata, salt=salt.hex(), key=codec.key_fingerprint, codec=codec)
+            wal = source.with_name(source.name + "-wal")
+            if (not state or state.check_pending or state.signature != list(signature)
+                    or state.wal_header != wechat_plaincache._wal_header(wal)):
+                return None
+            if state.overlay:
+                if not metadata.get("searchWalDigest") or metadata["searchWalDigest"] != _wal_digest(wal):
+                    return None
+            elif (state.main_pages != state.file_pages
+                    or _committed_wal_page_offsets(wal, base_page_count=state.main_pages,
+                                                   page_size=PAGE_SIZE)[1] is not None):
+                return None
+            db = sqlite3.connect(entry.plain.as_uri() + "?mode=ro&immutable=1", uri=True)
+            try:
+                return tables.intersection(row[0] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"))
+            finally:
+                db.close()
+        except (OSError, sqlite3.Error, ValueError, PlaintextCacheError, WeChatDirectError):
+            return None
+        finally:
+            if entry.locked:
+                entry.release()
 
     @read_stage("shardProbe")
-    def _locate_message_tables(self, tables: frozenset[str]) -> None:
+    def _locate_message_tables(self, tables: frozenset[str], *, search=False) -> None:
         for _attempt in range(3):
             candidates = self._message_database_sources()
             before = {
@@ -2080,11 +2141,10 @@ class DirectWeChatReader:
             probe_pages: dict[Path, int] = {}
             for source in (() if reuse else candidates):
                 count_read("shardsProbed")
-                found, pages_read = _sqlite_schema_message_tables(
-                    source,
-                    tables,
-                    master_hex=self._master_hex,
-                )
+                found = self._cached_search_tables(source, before[source][0], tables) if search else None
+                pages_read = 0
+                if found is None:
+                    found, pages_read = _sqlite_schema_message_tables(source, tables, master_hex=self._master_hex)
                 probe_pages[source] = pages_read
                 for table in found:
                     selected[table].append(source)
@@ -3523,6 +3583,59 @@ class DirectWeChatReader:
                 continue
         return result
 
+    def _favorite_rows(self, limit, offset, md5):
+        from wechat_media import _normalize_md5
+
+        sources = self._named_databases("emoticon.db")
+        if len(sources) != 1:
+            raise DirectSchemaError("favorite_database_unavailable")
+        db = self._open(sources[0])
+        if md5 is not None and not _normalize_md5(md5):
+            raise ValueError("favorite_md5_invalid")
+        sql = (" FROM kFavEmoticonOrderTable f LEFT JOIN kNonStoreEmoticonTable e ON e.md5=f.md5"
+               + (" WHERE f.md5=?" if md5 is not None else ""))
+        params = () if md5 is None else (md5.lower(),)
+        total = db.execute("SELECT count(*)" + sql, params).fetchone()[0]
+        rows = db.execute("SELECT f.md5,e.caption,e.cdn_url" + sql + " ORDER BY f.rowid LIMIT ? OFFSET ?",
+                          (*params, limit, offset))
+        return total, rows
+
+    def list_favorites(self, limit=20, offset=0, md5=None):
+        from wechat_media import emoji_cache_paths, _is_native_emoji_cdn_url
+
+        total, rows = self._favorite_rows(limit, offset, md5)
+        items = [{"md5": key, "caption": caption or "",
+                  "localAvailable": bool(emoji_cache_paths(self._storage.parent, key)),
+                  "cdnAvailable": _is_native_emoji_cdn_url(url)} for key, caption, url in rows]
+        end = offset + len(items)
+        return {"items": items, "total": total, "nextOffset": end if end < total else None}
+
+    def open_favorite(self, md5, *, allow_remote=False, original_only=False):
+        from wechat_media import fetch_emoji_media, open_cached_emoji_media, emoji_cache_paths, _normalize_md5
+
+        if not _normalize_md5(md5):
+            raise ValueError("favorite_md5_invalid")
+        total, rows = self._favorite_rows(1, 0, md5)
+        if total != 1:
+            raise MediaNotOpenableError("favorite_not_found_or_ambiguous")
+        key, _, url = next(rows)
+        root = self._storage.parent
+        provider = getattr(self, "_emoticon_cache_key_provider", None)
+        if provider and emoji_cache_paths(root, key):
+            try:
+                media = open_cached_emoji_media(account_root=root, emoji_md5=key, cache_key=provider(),
+                                                original_only=original_only)
+                if media is not None:
+                    return media
+            except (ValueError, OSError, RuntimeError):
+                if not allow_remote:
+                    raise
+        if allow_remote and url:
+            media = fetch_emoji_media(emoji_md5=key, native_url=url)
+            if media is not None:
+                return media
+        raise MediaNotOpenableError("favorite_full_media_unavailable")
+
     def _emoji_source(
         self, attributes: Mapping[str, str]
     ) -> tuple[Any, str | None, str | None]:
@@ -3610,19 +3723,12 @@ class DirectWeChatReader:
                     else:
                         if cached is not None and (result is None or cached.quality != "thumbnail"):
                             return cached
-            if result is not None:
-                return result
-            if not allow_remote or not native_url:
-                if cache_error is not None:
-                    raise cache_error
-                return None
-            return fetch_emoji_media(
-                emoji_md5=attributes["md5"],
-                native_url=native_url,
-                declared_size=int(declared)
-                if declared and declared.isdigit()
-                else None,
-            )
+            if allow_remote and native_url:
+                return fetch_emoji_media(emoji_md5=attributes["md5"], native_url=native_url,
+                                         declared_size=int(declared) if declared and declared.isdigit() else None) or result
+            if cache_error is not None and result is None:
+                raise cache_error
+            return result
         helper = None
         for path, quality in self._native_media_paths(payload, attributes):
             if kind == "image" and quality == "thumbnail":
@@ -4296,11 +4402,7 @@ class DirectWeChatReader:
                 native_is_self is not None and native_is_self != (sender_role == "self")
             ):
                 sender = None
-        content, payload_texts, compressed_gap = _message_content_projection(
-            row, base_type
-        )
-        if content is None and base_type == 48:
-            content = "位置分享（地点信息不可用）"
+        content, payload_texts, content_gap = _message_body(row, base_type)
         message: dict[str, Any] = {
             "serverId": str(server_id) if server_id is not None else None,
             "localId": local_id,
@@ -4330,14 +4432,8 @@ class DirectWeChatReader:
             message["senderGap"] = "sender_mapping_unresolved"
         elif sender_role == "unknown":
             message["directionGap"] = "message_status_unproven"
-        if content is None and base_type not in {3, 34, 43, 47}:
-            message["contentGap"] = compressed_gap or (
-                "call_status_unavailable"
-                if base_type == 50
-                else "message_type_unsupported"
-                if base_type not in _TYPE_NAMES
-                else "message_content_unparsed"
-            )
+        if content_gap:
+            message["contentGap"] = content_gap
         quote_identities: set[str] = set()
         missing_target = False
         for text in payload_texts:
@@ -4435,6 +4531,7 @@ class DirectWeChatReader:
         message_connections: Sequence[tuple[Path, sqlite3.Connection]],
         server_ids: Iterable[str],
         exact_media_lookup: bool,
+        misses=None,
     ) -> dict[str, dict[str, Any]]:
         wanted = sorted(
             {str(value).strip() for value in server_ids if str(value).strip()}
@@ -4472,6 +4569,19 @@ class DirectWeChatReader:
         if len(table_sources) > 1 and any(item[4] is None for item in table_sources):
             raise DirectSchemaError("message_identity_lookup_index_unavailable")
 
+        if misses:
+            # A second copy even outside this window must still undergo the
+            # normal conflict check. Only read IDs from the covering index.
+            counts = Counter()
+            ids = [key for key in wanted if ("server", key) in misses]
+            for _, connection, _, _, _ in table_sources:
+                for offset in range(0, len(ids), 500):
+                    batch = ids[offset:offset + 500]
+                    counts.update(str(row[0]) for row in connection.execute(
+                        f"SELECT server_id FROM {quoted_table} WHERE server_id IN ({','.join('?' * len(batch))})", batch))
+            wanted = [key for key in wanted if counts[key] != 1]
+            for key in wanted:
+                misses.pop(("server", key), None)
         candidates: dict[str, list[tuple[Path, sqlite3.Connection, sqlite3.Row]]] = {}
         for source, connection, status_expr, origin_expr, server_index in table_sources:
             indexed_by = (
@@ -4551,6 +4661,14 @@ class DirectWeChatReader:
         around_s: int | None = None,
         self_only: bool = False,
     ) -> dict[str, Any]:
+        return self._fetch_message_page(
+            session_native_id, since_s=since_s, end_s=end_s, since_sort_seq=since_sort_seq,
+            limit=limit, exact_media_lookup=exact_media_lookup, before_key=before_key,
+            allow_unindexed_time_fallback=allow_unindexed_time_fallback, around_s=around_s, self_only=self_only)
+
+    def _fetch_message_page(self, session_native_id, *, since_s, end_s, since_sort_seq=None,
+                            limit=None, exact_media_lookup=False, allow_unindexed_time_fallback=False,
+                            before_key=None, around_s=None, self_only=False, search_match=None):
         if limit is not None:
             limit = int(limit)
             if limit < 1:
@@ -4685,7 +4803,9 @@ class DirectWeChatReader:
                         (
                             "create_time >= ? AND create_time <= ?",
                             [int(since_s), int(upper_s)],
-                            sort_index,
+                            # Searching the entire window has no sort_seq bound.
+                            # Forcing that index makes SQLite visit every row twice.
+                            None if search_match is not None else sort_index,
                         )
                     )
                 else:
@@ -4828,6 +4948,19 @@ class DirectWeChatReader:
             if limit is not None
             else {}
         )
+        misses = {}
+        if search_match is not None:
+            for identity, candidates in grouped.items():
+                if len(candidates) != 1:
+                    continue
+                row = candidates[0][2]
+                kind = _base_message_type(row["local_type"])
+                content, _, gap = _message_body(row, kind)
+                # Removing a group sender prefix can only remove matches.
+                # Resolve a possibly empty body for the withoutText count.
+                if content and (content.endswith("\n") or search_match(content)):
+                    continue
+                misses[identity] = {"_miss": True, "content": content, "contentGap": gap}
         exact_messages = (
             self._private_messages_by_server_ids(
                 session_native_id=session_native_id,
@@ -4837,12 +4970,15 @@ class DirectWeChatReader:
                     identity[1] for identity in grouped if identity[0] == "server"
                 ],
                 exact_media_lookup=exact_media_lookup,
+                misses=misses,
             )
             if limit is not None
             else {}
         )
         for identity, candidates in grouped.items():
-            if limit is not None and identity[0] == "server":
+            if identity in misses:
+                messages[identity] = misses[identity]
+            elif limit is not None and identity[0] == "server":
                 exact = exact_messages.get(identity[1])
                 if exact is None:
                     raise DirectSchemaError("selected message identity disappeared")

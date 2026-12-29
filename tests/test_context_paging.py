@@ -153,6 +153,33 @@ def _public_identity(message: dict[str, object]) -> tuple[str, str] | None:
 
 
 class ContextPagingTests(unittest.TestCase):
+    def test_search_prefilter_preserves_decoded_text_and_conflicts_beyond_window(self):
+        from compression import zstd
+        from wechat_source import DirectSchemaError
+
+        def row(i, kind, content, packed=b"", stamp=10):
+            return (i, kind, i, 1, stamp, content, "", packed, "", i, 4, "")
+        packed = b"\x08\x9e\x02\x10\x02\x2a\x08\x08\x02\x12\x04meet\x58\x00"
+        source = SyntheticReader([[row(1, 1, zstd.compress(b"meet")), row(2, 34, "", packed),
+                                   row(3, 49, "<msg><appmsg><title>meet</title></appmsg></msg>"),
+                                   row(4, 1, "other"), row(5, 1, "")], []])
+        self.addCleanup(source.close)
+        reader = source.reader
+        del reader._message_from_row
+        reader.include_media = False
+        opts = dict(since_s=1, end_s=20, limit=10)
+        normal = reader.fetch_messages(SESSION_ID, **opts)["messages"]
+        def fast():
+            return reader._fetch_message_page(SESSION_ID, **opts, search_match=lambda s: "meet" in s)["messages"]
+        hits = fast()
+        self.assertEqual([m for m in hits if not m.get("_miss")], normal[:3])
+        self.assertEqual([m["content"] for m in hits[:3]], ["meet"] * 3)
+        self.assertTrue(hits[-1]["contentGap"])
+        source.shards[1][1].execute(f"INSERT INTO {MESSAGE_TABLE} VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                                    row(4, 1, "edited", stamp=30))
+        with self.assertRaisesRegex(DirectSchemaError, "message_identity_is_conflicting"):
+            fast()
+
     def test_indexed_window_streams_first_batch_in_full_legacy_order(self):
         source = SyntheticReader([[
             _message_row(local_id=i if i % 11 else 0, server_id=i if i % 5 else 0,

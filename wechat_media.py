@@ -183,12 +183,16 @@ def open_emoji_media(
 
 
 def emoji_cache_paths(account_root: Path | str, emoji_md5: str) -> tuple[Path, ...]:
-    """Locate only this account's exact MD5 files in native monthly caches."""
+    """Prefer this account's Persist file, then exact monthly copies."""
     md5 = _normalize_md5(emoji_md5)
     if md5 is None:
         return ()
     try:
         root = Path(account_root).resolve(strict=True)
+    except OSError:
+        return ()
+    paths = [root / "business" / "emoticon" / "Persist"]
+    try:
         cache = root / "cache"
         cache.resolve(strict=True).relative_to(root)
         months = sorted(
@@ -196,12 +200,13 @@ def emoji_cache_paths(account_root: Path | str, emoji_md5: str) -> tuple[Path, .
              if re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", item.name)),
             key=lambda item: item.name, reverse=True,
         )
+        paths.extend(month / "Emoticon" for month in months)
     except (OSError, ValueError):
-        return ()
+        pass
     result = []
-    for month in months:
+    for directory in paths:
         try:
-            candidate = (month / "Emoticon" / md5[:2] / md5).resolve(strict=True)
+            candidate = (directory / md5[:2] / md5).resolve(strict=True)
             candidate.relative_to(root)
             if candidate.is_file():
                 result.append(candidate)
@@ -212,7 +217,7 @@ def emoji_cache_paths(account_root: Path | str, emoji_md5: str) -> tuple[Path, .
 
 def open_cached_emoji_media(
     *, account_root: Path | str, emoji_md5: str, cache_key: bytes,
-    declared_size: int | None = None,
+    declared_size: int | None = None, original_only: bool = False,
 ) -> LocalMedia | None:
     """Read one message-bound cache asset, including derived WXGF copies."""
     from cryptography.hazmat.primitives import padding
@@ -239,6 +244,8 @@ def open_cached_emoji_media(
         except (OSError, ValueError):
             continue
         if payload.startswith(b"wxgf"):
+            if original_only:
+                continue
             from wechat_wxgf import wxgf_to_image
 
             decoded = wxgf_to_image(payload)

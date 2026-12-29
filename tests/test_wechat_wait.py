@@ -22,6 +22,10 @@ class WaitTests(unittest.TestCase):
                                   {"me": me, "names": [], "topics": ["hello", "例会"]}, cli._normalize_name)
         hits, _ = matches("请@小林 确认", me=True)
         self.assertEqual(hits[0][1]["reasons"], ["at_text_clue"])
+        members["mine"].update(displayName="小周", remark="阿林", alias="abc")
+        for alias in ("小林", "小周", "阿林", "ABC"):
+            self.assertEqual(matches("@" + alias + "在吗", me=True)[0][0][1]["reasons"], ["at_text_clue"])
+        self.assertFalse(matches("@abc_2", me=True)[0])
         hits, gaps = matches("例会", quote={"platformMessageId": "99"})
         self.assertEqual((hits[0][1]["quoteRole"], gaps["unknownQuote"]), ("unknown", 1))
         self.assertFalse(matches("wxid_hello:\n收到")[0])
@@ -184,6 +188,17 @@ class WaitTests(unittest.TestCase):
 
 
 class WaitCommandTests(unittest.TestCase):
+    def test_watch_empty_future_window_and_incomplete_quote(self):
+        code, report = self.run_command(mock.Mock(), "--watch-me", "--since", "2099-01-01",
+                                        wait={"status": "timed_out", "since": 0})
+        self.assertEqual((code, report["watch"]["gaps"]), (0, {}))
+        args = cli.parser().parse_args(["wait-new", "--account", "secondary", "--target", "filehelper",
+                                        "--since", "2026-01-01", "--watch-me"])
+        page = {"messages": [{}], "quotedMessages": [{"content": "no server ID"}],
+                "watch": {"gaps": {}}, "coverage": {"unreadableContentCount": 0}}
+        with mock.patch.object(cli, "iter_context_pages", return_value=[page]):
+            self.assertEqual(cli._paced_read(args, "filehelper"), [{}])
+
     def run_command(self, session, *extra, wait=None, login=None, read=lambda *_args: []):
         args = cli.parser().parse_args(["wait-new", "--account", "secondary", "--target", "filehelper",
                                         "--since", "1970-01-01T08:00:00", "--config", "synthetic.json", *extra])

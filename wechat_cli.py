@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from copy import deepcopy
 import dataclasses
 from functools import wraps
@@ -666,6 +666,10 @@ def _search_excerpt(text, position):
 
 def _search_hits(reader, label, args, since, until, terms, counts):
     """Scan one account with a single reader. Page keys never cross chat boundaries."""
+    def matching(text):
+        folded = unicodedata.normalize("NFKC", text).casefold()
+        return folded, [words for words in terms if all(word in folded for word in words)]
+
     discovery = _changes_account_result(
         reader, account=label, since_s=since, until_s=until,
         cutoff_s=reader.snapshot_cutoff_s,
@@ -690,10 +694,10 @@ def _search_hits(reader, label, args, since, until, terms, counts):
         before = members = newest = None
         while True:
             try:
-                page = reader.fetch_messages(
+                page = reader._fetch_message_page(
                     native_id, since_s=since, end_s=until, limit=MAX_SCAN_MESSAGES,
                     allow_unindexed_time_fallback=True, before_key=before,
-                    self_only=args.self_only,
+                    self_only=args.self_only, search_match=lambda text: matching(text)[1],
                 )
             except SessionMessageDatabaseMissingError:
                 counts["noLocalHistory"] += 1
@@ -711,8 +715,9 @@ def _search_hits(reader, label, args, since, until, terms, counts):
                 if not text:
                     counts["withoutText"] += 1
                     continue
-                folded = unicodedata.normalize("NFKC", text).casefold()
-                matched = [words for words in terms if all(word in folded for word in words)]
+                if message.get("_miss"):
+                    continue
+                folded, matched = matching(text)
                 if not matched:
                     continue
                 counts["matches"] += 1
@@ -2065,7 +2070,7 @@ def _timeline_selection(context, keyword, gaps):
     window = context["requestedWindow"]
     # Only native server IDs link replies. Never join on local IDs or quoted text.
     servers = {m["serverId"]: i for i, m in enumerate(rows) if m.get("serverId") not in (None, "0")}
-    targets = {m["serverId"]: m for m in context["quotedMessages"]}
+    targets = {m["serverId"]: m for m in context["quotedMessages"] if m.get("serverId") not in (None, 0, "0")}
     links = [[] for _ in rows]
     clues, selected = {}, {}
     wanted = keyword.casefold() if keyword else None
@@ -2201,7 +2206,7 @@ def _reply_ancestors(reader, chat, anchor, by_server, gaps):
     return chain
 
 
-def _mention_preview(chat, anchor, text):
+def _mention_preview(chat, anchor, text, contacts):
     import wechat_helper as helper
 
     if not chat.endswith("@chatroom"):
@@ -2216,7 +2221,13 @@ def _mention_preview(chat, anchor, text):
             helper._text(text)
     except helper.HelperError as exc:
         return None, str(exc)
+    label = contacts.get(member, {})
+    name = label.get("displayName") if not label.get("labelGap") else None
+    suggested = None
+    if name and text is not None:
+        suggested = text if text.startswith("@" + name) else f"@{name}\u2005{text}"
     return {"target": chat, "member": member, "text": text,
+            "memberDisplayName": name, "suggestedText": suggested,
             "capability": helper.CAPABILITIES["send-at-text"]}, None
 
 
@@ -2274,7 +2285,7 @@ def _reply_context(reader, args, cutoff):
         return "nearby"
 
     nearby = [{**receipt(m), "relation": relation(m)} for m in rows if str(m.get("serverId")) not in excluded]
-    preview, reason = _mention_preview(chat, anchor, args.text)
+    preview, reason = _mention_preview(chat, anchor, args.text, contacts)
     result = {
         "account": args.account, "contact": _safe_contact(contacts[chat], args.account),
         "anchor": receipt(anchor), "evidence": evidence(reader, chat, anchor, by_server),
@@ -2636,18 +2647,31 @@ def command_sticker(args: argparse.Namespace) -> int:
     identity = account["expected_source_identity_sha256"].removeprefix("sha256:")
     index = config.with_name(f"stickers-{args.account}-{identity}.sqlite3")
 
-    def read_emoji(locator):
-        with _reader(account, int(time.time())) as reader:
-            if reader.resolve_locator(locator).get("kind") != "emoji":
-                raise ProductError("sticker_requires_emoji_locator")
-            data = reader.open_locator(locator)
-            quality = reader.resolve_locator(locator).get("quality")
-            if quality not in {"original", "standard"}:
-                raise ProductError("sticker_full_media_unavailable")
-            return data, quality
+    reader = None
+    def get_reader():
+        nonlocal reader
+        if reader is None:
+            reader = stack.enter_context(_reader(account, int(time.time())))
+        return reader
+
+    def read_emoji(kind, value, quality=None):
+        reader = get_reader()
+        if kind == "favorite":
+            media = reader.open_favorite(value, allow_remote=not args.local_only, original_only=quality == "original")
+            return media.payload, media.quality, media.source
+        if reader.resolve_locator(value).get("kind") != "emoji":
+            raise ProductError("sticker_requires_emoji_locator")
+        data = reader.open_locator(value, allow_remote=not args.local_only)
+        resolved = reader.resolve_locator(value)
+        quality = resolved.get("quality")
+        if quality not in {"original", "standard"}:
+            raise ProductError("sticker_full_media_unavailable")
+        return data, quality, resolved.get("materializationSource")
 
     try:
-        result = stickers.run(args, index, read_emoji, _media_view)
+        with ExitStack() as stack:
+            result = stickers.run(args, index, read_emoji, _media_view,
+                                  lambda *page: get_reader().list_favorites(*page))
     except stickers.StickerError as exc:
         raise ProductError(str(exc), **exc.details) from exc
     sys.stdout.buffer.write(_canonical_bytes({"status": "success", "account": args.account, **result}))
@@ -5936,7 +5960,7 @@ def _paced_read(args, query, *window) -> list[dict[str, Any]]:
         if result.get("watch"):
             gaps.update(result["watch"]["gaps"])
             gaps["unreadableContent"] += result["coverage"]["unreadableContentCount"]
-            targets = {m["serverId"]: m for m in result["quotedMessages"]}
+            targets = {m["serverId"]: m for m in result["quotedMessages"] if m.get("serverId") not in (None, 0, "0")}
             for message in result["messages"]:
                 target = targets.get((message.get("quote") or {}).get("platformMessageId"))
                 if target:
@@ -6299,7 +6323,7 @@ def command_wait_new(args):
         result = _finish_wait(result, read, matching_only=bool(watch))
         if watch and result["status"] != "locked":
             info.update(account=args.account, target=target,
-                        watch={"query": watch, "gaps": getattr(args, "_watch_gaps", None)})
+                        watch={"query": watch, "gaps": getattr(args, "_watch_gaps", {})})
     except (Exception, KeyboardInterrupt) as exc:
         details = getattr(exc, "details", {})
         failed = "login_required" if details.get("requiredAction") == helper.OWNER_RELOGIN else (

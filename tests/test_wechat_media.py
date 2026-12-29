@@ -69,6 +69,39 @@ class _FakeOpener:
 
 
 class EmojiMediaTests(unittest.TestCase):
+    def test_sticker_multiple_locators_share_tags_and_keep_item_note(self):
+        import wechat_cli as cli
+        with tempfile.TemporaryDirectory() as tmp:
+            def run(action, *args):
+                command = cli.parser().parse_args(["sticker", action, "--account", "primary", *args])
+                read = lambda *_: (GIF, "original", "remote")
+                return cli.stickers.run(command, Path(tmp) / "index", read, None, None)
+            row = run("add", "--locator", "a", "--locator", "b")
+            self.assertEqual((row["indexedSources"], row["distinctItems"]), (2, 1))
+            key = row["ids"][0]
+            run("tag", "--id", key, "--tag", "hi")
+            self.assertFalse(run("find", "--untagged")["items"])
+            run("tag", "--id", key, "--remove-tag", "HI", "--note", "中文备注")
+            hit = run("find", "--untagged", "--query", "备注")["items"][0]
+            self.assertEqual((hit["sourceKinds"], hit["sourceCount"]), (["locator"], 2))
+
+    def test_sticker_send_limits_check_bytes_and_dimensions(self):
+        import wechat_cli as cli
+        with tempfile.TemporaryDirectory() as tmp:
+            def run(action, *args):
+                command = cli.parser().parse_args(["sticker", action, "--account", "primary", *args])
+                return cli.stickers.run(command, Path(tmp) / "index", None, lambda *_: {}, None)
+            for width, frames, size, action in ((1024, 2, 1048576, "send-emoticon"),
+                                                 (1025, 1, 0, "send-image"), (2, 2, 1048577, None)):
+                path = Path(tmp) / "source.gif"
+                Image.new("RGB", (width, 1)).save(path, save_all=True,
+                    append_images=[Image.new("RGB", (width, 1), "red")] * (frames - 1))
+                path.write_bytes(path.read_bytes().ljust(size, b"\0"))
+                key = run("add", "--path", str(path))["ids"][0]
+                result = run("open", "--id", key, "--output", str(Path(tmp) / key))
+                self.assertEqual((result["send"] or {}).get("action"), action)
+                self.assertEqual("sendUnavailable" in result, action != "send-emoticon")
+
     def test_monthly_cache_decrypts_only_verified_message_bytes(self):
         key = b"synthetic-key-16"
         md5 = hashlib.md5(GIF, usedforsecurity=False).hexdigest()
@@ -82,12 +115,17 @@ class EmojiMediaTests(unittest.TestCase):
                 encryptor = Cipher(algorithms.AES(key), modes.CBC(key)).encryptor()
                 source.write_bytes(encryptor.update(padded) + encryptor.finalize())
             self.assertIn("2026-11", str(emoji_cache_paths(root, md5)[0]))
+            persist = root / "business" / "emoticon" / "Persist" / md5[:2] / md5
+            persist.parent.mkdir(parents=True)
+            persist.write_bytes(source.read_bytes())
+            self.assertEqual(emoji_cache_paths(root, md5)[0], persist.resolve())
             wrong_md5_path = root / "cache" / "2026-11" / "Emoticon" / "00" / ("0" * 32)
             wrong_md5_path.parent.mkdir(parents=True)
             wrong_md5_path.write_bytes(source.read_bytes())
             media = open_cached_emoji_media(account_root=root, emoji_md5=md5,
                                             cache_key=key, declared_size=len(GIF))
             self.assertEqual(media, LocalMedia(GIF, "emoji.gif", "image/gif", "original"))
+            persist.unlink()
             for wrong_key, wrong_md5, size in ((b"wrong-key-16byte", md5, len(GIF)),
                                                 (key, "0" * 32, len(GIF)),
                                                 (key, md5, len(GIF) + 1)):

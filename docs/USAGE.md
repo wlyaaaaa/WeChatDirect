@@ -4,7 +4,7 @@ WeChatDirect 供 AI 在 Windows 电脑上查微信。可以跨主副号的群聊
 
 它面向其他项目交付同一份有序消息和真实可读的媒体：保留发送者、引用关系，以及每次图片、表情包和其他附件出现的位置。媒体含义由消费项目和 AI 在实际读取后理解。HTML 只是可选查看方式，不是 AI 的输入要求或运行依赖。
 
-源数据库和缓存始终只读。普通 `context` 只查本机；显式 `export-context` 或 `media-open` 可以按选定消息自带的原生微信 CDN 地址物化表情，并严格核对原生 MD5、声明大小和图片解码结果。`--local-only` 可禁止这一步。读取入口不会改写 WeChat 数据、自动登录、打开远端主页、点赞、评论或启动后台同步，也不会搜索或拼造媒体地址、补抓全账号历史。可选 `helper` 命令通过独立的原生服务执行显式发送或管理动作，见下文。
+源数据库和缓存始终只读。普通 `context` 只查本机；显式 `export-context`、`media-open` 或表情库的登记和打开可以按选定消息或收藏自带的原生微信 CDN 地址物化表情，并严格核对原生 MD5、声明大小和图片解码结果。`--local-only` 可禁止这一步。读取入口不会改写 WeChat 数据、自动登录、打开远端主页、点赞、评论或启动后台同步，也不会搜索或拼造媒体地址、补抓全账号历史。可选 `helper` 命令通过独立的原生服务执行显式发送或管理动作，见下文。
 
 处理大群中的本人参与时，`context --self-only`在原生发送者归属层筛选，再解码本人消息；归属未确定的消息仍返回，不能当作没有本人发言。分页、固定时间窗口与引用目标保持，`selectionScope`明确其只覆盖本人及待定发送者。需要对方前后回应时，用普通`context --around <时间>`补读；该筛选不声称已读全群或全部必要语境，也不检测已消失历史或所有旧消息修订。
 
@@ -112,7 +112,7 @@ wechat-direct context --account <命中的账号> --contact "<命中的 contact>
 ```
 
 - 默认查已配置的主副号（`both`），可限定 `primary` 或 `secondary`。两个账号来源不同时并行读取，合并排序后再分页。默认一起查群聊和私聊，含隐藏会话。限定类型用 `--chat-type group` 或 `--chat-type private`。公众号会话不在其中。`--self-only` 保留本人和归属待定的消息。
-- 默认从查询截止时间向前查 7 天。`--since` 和 `--until` 含两端，未写时区按北京时间，截止只写日期时含当天，最晚查到调用时。按次读本机当前会话表中最近活动不早于起点或活动时间不明的聊天，分批读完时间窗。不会建立常驻索引、发消息或下载附件。
+- 默认从查询截止时间向前查 7 天。`--since` 和 `--until` 含两端，未写时区按北京时间，截止只写日期时含当天，最晚查到调用时。按次读本机当前会话表中最近活动不早于起点或活动时间不明的聊天，分批读完时间窗。不会建立常驻索引、发消息或下载附件。搜索在数据库与写入日志均能核实时复用明文快照查表，仍逐条解码压缩正文、XML 和微信已有的语音转写。命中、重复编号或筛选本人时才进一步核对发送者等信息。
 - 同一个 `--keyword` 内用空格隔开的词须在同一条消息出现，顺序不限。重复给出 `--keyword` 表示任一组命中即可。忽略英文大小写、兼容全半角，同一条只计一次。只记得大意时由 AI 拆词、换说法。分散在几条里的话可先搜一个特征词，再读前后文。
 - 默认从新到旧返回 20 条，`--limit` 可选 1–80。`--by-chat` 每个聊天列最新一条和该聊天的命中数 `chatMatches`。总数见 `totalMatches` 和 `matchingChats`。同名聊天、同一群在两个号的记录分开。继续读时沿用原条件和返回的 `since`、`until`，把 `nextOffset` 传给 `--offset`，为 null 时读完。每次重新查询，期间补入或撤回的旧消息会影响排序。
 - `hits` 含账号、聊天、发送者、北京时间、消息定位和原文片段。用同一项的 `account`、`contact`、`time` 交给 `context`，核对 `nativeId`。有服务器编号时可直接用 `reply-context` 追引用，把 `contact` 传给 `--target`，把 `nativeId.value` 传给 `--server-id`。查约定后续变化还可使用 `commitment-timeline`。
@@ -180,7 +180,7 @@ wechat-direct reply-context --account primary --target "123456@chatroom" --serve
 
 - `anchor` 是选中的原话，`sender` 标明实际发言人。`evidence.atSelf` 表示原生 @ 是否点到本人，缺证据时为 null。`quoteRole` 表示原话直接引用了谁，`self` 表示本人，`unknown` 表示归属不明，null 表示没有引用。`quotedMessages` 从最近的一层开始，按同聊天的原生引用向前追最多 8 层，可以超出附近时间窗。
 - `--limit` 默认扫描 30 条，可选 1–80，取原话前后各一天内最接近的本机消息。`messages` 按时间排列，省去已单列的原话和上游引用。`relation=direct_reply` 直接引用原话，`follow_up` 沿本页引用链继续回复，`nearby` 只供看前后文。没有引用时由 AI 结合内容判断。看 `coverage.nearbyHasMore` 和 `gaps` 核对范围和缺口，附件仍需实际打开。
-- `mentionPreview` 只给群里原话发送者的 @ 预览，不会 @ 他引用的人。身份不明、本人消息或私聊等不能预览时看 `mentionUnavailable`。当前原生助手不支持发送微信引用气泡，群 @ 接口也未经实群验收。此命令不连接原生助手、不接受 `--send`，即使带 `--text` 也只预览，`sent=false`。
+- `mentionPreview` 只给群里原话发送者的 @ 预览，不会 @ 他引用的人。`member` 是成员原生 ID，`memberDisplayName` 是本机可核实的显示名。`text` 保留输入，`suggestedText` 给出带 `@显示名` 和一个 U+2005 空格的正文，已以该称呼开头时保持原样。缺显示名或未传 `--text` 时建议正文为 null。群 @ 助手只写原生成员名单，不会替你补正文。身份不明、本人消息或私聊等不能预览时看 `mentionUnavailable`。当前原生助手不支持发送微信引用气泡，群 @ 接口也未经实群验收。此命令不连接原生助手、不接受 `--send`，即使带 `--text` 也只预览，`sent=false`。
 
 ### 称呼表
 
@@ -308,28 +308,36 @@ wechat-direct media-open --account primary --locator "<media-locator>" --output 
 
 helper 新发的语音也可按同一消息精确读回。优先匹配原生服务器 ID；语音记录尚无服务器 ID 时，只补查当前账号中同聊天、本地消息 ID 与时间的唯一记录，不改源库。仍须实际读取媒体验收，发送回执的 `wechatAccepted` 本身不代表已读回。
 
-本机加密月缓存中的新表情可由 `media-open`、导出或保全直接物化，保留动画并核对同消息的 MD5 与长度。这条补充读取路线需要已安装 helper，且所选账号当前登录；它只读校验实际微信核心与前后账号身份，缓存密钥仅留内存，不注入 DLL、不启动原生服务或会话。普通 `context` 仅报告可物化，不读取微信进程；条件不满足就保留真实缺口，原有标准缓存读取和原生 CDN 规则不变。
+本机加密表情依次查同账号的 Persist 和月缓存，`media-open`、导出或保全可显式读取。原图核对 MD5 和已知长度。微信转码的 WXGF 按同一 MD5 路径定位，能解码时标为正常图（`standard`），转换后的字节与原图可能不同。这条补充读取路线需要已安装 helper，且所选账号当前登录；它只读校验实际微信核心与前后账号身份，缓存密钥仅留内存，不注入 DLL、不启动原生服务或会话。普通 `context` 仅报告可物化，不读取微信进程；条件不满足就保留真实缺口，原有标准缓存读取和原生 CDN 规则不变。
 
 ### `sticker` 私人表情库
 
-先指定账号和来源，默认空库。可登记本人已保存的收藏文件、文件夹，或指定聊天中自己、别人发来的表情。当前入口不能列出微信收藏面板，也不会自动扫聊天、监控目录或发送消息。
+默认空库。按账号查看微信收藏面板，选定后才登记。也可登记本机文件、目录或同号聊天表情。不会自动扫聊天、同步收藏、监控目录或发送消息。
 
 ```powershell
+wechat-direct sticker favorites --account primary --limit 20 --offset 0
+wechat-direct sticker add --account primary --from-favorites --limit 10 --offset 0
+wechat-direct sticker add --account primary --from-favorites --md5 "<收藏条目的 md5>" --local-only
 wechat-direct sticker add --account primary --path "<收藏目录>" --note "平常聊天"
 wechat-direct sticker add --account primary --path "<收藏文件.gif>" --tag "收到" --tag "点头"
 wechat-direct sticker add --account primary --locator "<同号聊天表情的 locator>" --note "周三群聊里发来的点头"
+wechat-direct sticker find --account primary --untagged
 wechat-direct sticker find --account primary --query "点头"
 wechat-direct sticker open --account primary --id "<items 中的 id>" --output "<任务临时目录>/chosen"
 wechat-direct sticker tag --account primary --id "<id>" --tag "收到" --tag "轻松"
+wechat-direct sticker tag --account primary --id "<id>" --add-tag "点头" --remove-tag "轻松" --note "适合确认安排"
 wechat-direct sticker remove --account primary --id "<id>"
 ```
 
-- `add` 对目录只读当前层的 GIF、PNG、JPEG 和 WebP 文件。再运行一次可登记新增或替换的文件。聊天来源取同号 `context` 或 `wait-new` 的 `kind=emoji` 定位值，只用本机可读内容，拒绝缩略图。想记住哪天、哪个聊天或谁发来的，把已核实的信息写在该来源的 `--note` 里。
+- `favorites` 只读本账号本机收藏顺序表，按原顺序返回 `items`、总数 `total` 和下一页 `nextOffset`。`localAvailable` 表示同 MD5 的本机文件存在，`cdnAvailable` 表示有微信原生地址，能否解码或下载以实际打开为准。不会下载或建立索引。
+- `add --from-favorites` 登记指定页（默认第一页 20 条），或单独用 `--md5` 选择一张。自带的 `caption` 可搜索。聊天的 `--locator` 可重复。两种来源在登记和打开时先查本机，必要时从同条记录的原生 CDN 补取并核对 MD5 和图片格式。`add`、`open` 加 `--local-only` 禁止联网。多项登记有缺口时查 `gapCount` 和 `gaps`。
+- `add` 对目录只读当前层的 GIF、PNG、JPEG 和 WebP 文件。再运行一次可登记新增或替换的文件。聊天来源取同号 `context` 或 `wait-new` 的 `kind=emoji` 定位值，拒绝缩略图。想记住哪天、哪个聊天或谁发来的，把已核实的信息写在该来源的 `--note` 里。
 - `.frames.png` 和 `.still.png` 是上文 `media-open` 及 `sticker open` 的预览专用后缀。登记目录时跳过这两类文件并计入 `skippedPreviews`，单独登记会返回 `sticker_preview_not_original`。请选原文件，普通 PNG 可直接登记。
-- 聊天表情原位置只剩缩略图时，显式打开会再查同一条消息的本机月缓存。若仍只有缩略图，`media-open` 保留可看的缩略图，表情库则尝试这张表情的其他已登记来源。普通消息列表不会为此额外打开缓存。
-- 相同字节只算一张，保留多个来源，重复登记会合并标签。目录回执列出前 20 个不同的 `ids` 和前 20 个读取缺口，完整计数看 `distinctItems` 和 `gapCount`。`find` 按标签、备注和文件名查找，空格分词全部匹配。省略 `--query` 可浏览，`--locator` 可从原消息反查。每页默认 20 条，`--limit` 可设 1–80，沿用原条件把 `nextOffset` 传给 `--offset` 续查。`tag` 替换全部标签，省略 `--tag` 清空。
+- 聊天表情原位置只剩缩略图时，显式打开会再查同一条消息对应的本机 Persist 和月缓存。若仍只有缩略图，`media-open` 保留可看的缩略图，表情库则尝试这张表情的其他已登记来源。普通消息列表不会为此额外打开缓存。
+- 相同字节只算一张，保留多个来源，重复登记会合并标签。目录回执列出前 20 个不同的 `ids` 和前 20 个读取缺口，完整计数看 `distinctItems` 和 `gapCount`。`find` 按标签、备注和文件名查找，空格分词全部匹配。省略 `--query` 可浏览，`--locator` 可从原消息反查。用 `--untagged` 只看没有标签的条目，`sourceKinds` 列出 `favorite`、`locator`、`path` 中实际登记的来源。分页默认 20 条，`--limit` 可设 1–80，沿用原条件把 `nextOffset` 传给 `--offset` 续查。
+- `tag --tag` 替换全部标签，不能和增删标签混用。`--add-tag` 与 `--remove-tag` 可同时使用、分别重复。`--note` 更新条目备注，单独用时保留标签，空字符串清空条目备注。只传账号和 ID 的 `tag` 仍清空标签。
 - `open` 逐一核对来源与登记时的 SHA-256。文件移动、被替换或聊天缓存消失时，只有其他来源仍匹配才能交付。新输出以后缀匹配实际格式，`quality=standard` 表示微信本机缓存提供的正常图。AI 实际打开 `view.path` 再判断用途和语气，动图按上文 `media-open` 的帧表和完整性说明查看。
-- 另有发送授权并核对目标后，才将 `send.account`、`send.path` 交给下文的 `helper`。GIF 用 `send-emoticon`，其他静态图片用 `send-image`。其他多帧格式仅供查看，`send=null`。不要把预览帧表当原件发出去。`open` 只交付文件，用完清理临时原件和预览。
+- 另有发送授权并核对目标后，才将 `send.account`、`send.path` 交给下文的 `helper`。真实 GIF 在文件不超过 1 MiB（1,048,576 字节）且宽、高各不超过 1024 像素时才建议 `send-emoticon`。超限原因见 `sendUnavailable`，单帧改建议 `send-image`，多帧为 `send=null`。其他静态图片用 `send-image`。其他多帧格式仅供查看，`send=null`。不要把预览帧表当原件发出去。`open` 只交付文件，用完清理临时原件和预览。
 - 索引随 `accounts.json` 放在同目录，按槽位和来源身份分开，沿用本机 `personal_data_access` 检查。只存本机引用、文件特征、标签和备注，不复制整库。索引和回执含私人信息，仅留本机。`remove` 只移除这张图的索引和全部引用，保留原文件和微信记录。
 
 ### `preserve`：保全一个明确的聊天窗口
@@ -519,7 +527,7 @@ wechat-direct wait-new --account secondary --contact "<群名>" --chat-type grou
 ```
 
 - 任选一项即可，多项命中只列一次。群聊和私聊都要明确选 `primary` 或 `secondary`。不与 `--include-self`、`--self-only`、`--contains`、`--around` 合用。不带筛选条件时仍按原方式等待或阅读。
-- `--watch-me` 查群里原生 @ 本人和群聊、私聊中直接引用本人消息的回复。`watch.reasons` 的 `native_at_self` 只认同消息原生 @ 名单里与本账号匹配的身份，`quoted_self` 要能在同一聊天按消息 ID 查回本人发的原话。群里只有 @ 字样、找不到原生名单时，按本群可核实的本人昵称、微信号或原生 ID 匹配到的仅标 `at_text_clue`。看 `atSelf` 区分是、否和无法确认（null），`quoteRole` 为 `unknown` 表示引用归属不明，null 表示没有识别到引用。
+- `--watch-me` 查群里原生 @ 本人和群聊、私聊中直接引用本人消息的回复。`watch.reasons` 的 `native_at_self` 只认同消息原生 @ 名单里与本账号匹配的身份，`quoted_self` 要能在同一聊天按消息 ID 查回本人发的原话。群里只有 @ 字样、找不到原生名单时，按本群可核实的本人昵称、微信号、备注、显示名或原生 ID 匹配到的（如“@小林在吗”）仅标 `at_text_clue`。看 `atSelf` 区分是、否和无法确认（null），`quoteRole` 为 `unknown` 表示引用归属不明，null 表示没有识别到引用。
 - `--watch-name` 匹配指定称呼的文字片段，标 `name_text`。同名、转述都有可能。AI 按话题给出多组 `--watch-topic`，一组内空格分词须在同条文字中全部出现，组间任选。兼容全半角、忽略英文大小写，标 `topic_clue`。这两项可重复。只比对本条可读文字，语音仅含微信已有转写，不看附件内容。相关性和是否要回由 AI 看原话及前后文判断，命中不会自动发送。
 - `context` 先在扫描页里找命中，再按 `--return-limit` 取最新几条。即使本页为空，只要 `coverage.hasMore` 为真，就保留账号、聊天和全部筛选条件，带上 `--cursor` 续读。另用不带筛选的 `context --around` 看前后文。检查 `watch.gaps` 的发送者不明、引用归属不明和 @ 字样无法核实的数量，以及 `coverage` 的正文缺口。未知发送者不会触发等待。
 - 筛选等待以本机记录为准。首次收到对方事件后等 `--settle-seconds` 再核对，连续闲聊不延长这一轮。本人发言不会触发或取消别人的命中。未命中继续等，重连按原时间补读。到点、断连或登录状态变化时也看 `new` 和 `finalReadError`。`new` 只列命中，带发送者、消息 ID、原文、理由和可读的被引原话。`nextSince` 只推进到最新命中，无命中保持原值，仍按秒排除起点。核对同一秒或迟到记录可用含起点的 `context`，按账号、聊天和消息 ID 去重。

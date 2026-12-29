@@ -342,6 +342,36 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(report["wait"]["nextSince"], cli._paced_moment(stamp))
         self.assertEqual(session.execute.call_count, 1)  # sent, and never received
 
+    def test_filtered_wait_does_not_take_over_unfiltered_wait_after(self):
+        args = cli.parser().parse_args(["wait-new", "--account", "secondary", "--target", "wxid_synthetic",
+                                        "--since", "2026-01-01", "--watch-topic", "例会"])
+        session = mock.Mock()
+        session.close.return_value = {}
+        stamp = cli._parse_time("2026-01-01T10:00:02", default=0)
+        replies = []
+
+        def execute(request):
+            if request["action"] == "send-text":
+                return {"status": "success", "wechatAccepted": True}
+            if not replies:
+                replies.append({"createTime": stamp, "senderRole": "other", "content": "能"})
+                return {"events": [{"received_at": stamp, "is_self": False}]}
+            return {"events": []}
+
+        session.execute.side_effect = execute
+        def during_watch():
+            code, report, _ = self.wait_after(session, lambda *_: replies, "--max-minutes", "0.02")
+            return code, report["wait"]
+
+        # Run the sender inside the watch's lifetime, including its presence marker.
+        import wechat_wait
+        original = wechat_wait.wait_new
+        def wait(**kwargs):
+            return during_watch() if kwargs["matching_only"] else original(**kwargs)
+        with mock.patch.object(wechat_wait, "wait_new", side_effect=wait):
+            code, result = cli._wait_on_session(args, mock.Mock(), args.target, 0, lambda: [], {})
+        self.assertEqual((code, result["status"], [m["content"] for m in result["new"]]), (0, "new_messages", ["能"]))
+
     def test_busy_connection_sends_nothing_and_hands_every_bubble_back(self):
         session = mock.Mock()
         session.start.side_effect = helper.HelperError("helper_start_failed", diagnosticCode=helper.BRIDGE_BUSY)

@@ -39,6 +39,7 @@ from zoneinfo import ZoneInfo
 
 import wechat_paced as paced
 import wechat_stickers as stickers
+from wechat_focus import match_page, message_text as _search_text
 
 from wechat_source import (
     DirectWeChatReader,
@@ -654,13 +655,6 @@ def command_changes(args: argparse.Namespace) -> int:
         )
     )
     return 0
-
-
-def _search_text(message, group):
-    text = str(message.get("content") or "")
-    if group and message.get("senderUsername"):
-        text = text.removeprefix(message["senderUsername"] + ":\n")
-    return text
 
 
 def _search_excerpt(text, position):
@@ -1574,7 +1568,6 @@ def _context_result_raw(
         match_count = len(matches) if contains else None
         content_gaps = sum(bool(item.get("contentGap")) for item in scanned)
         if watch:
-            from wechat_focus import match_page
             hits, watch_gaps = match_page(reader, contact["nativeId"], scanned, contacts, watch, _normalize_name)
             chosen = hits[-return_limit:]
             selected, anchor_index = [item for item, _ in chosen], None
@@ -6086,10 +6079,10 @@ def command_send_paced(args: argparse.Namespace) -> int:
                     send=lambda text: session.execute({"action": "send-text", "target": target, "text": text}))
                 watched = args.wait_after and helper.named_lock_exists(helper.waiter_name(args.account, target))
                 if args.wait_after and result["status"] == "sent" and not watched:
-                    turn.close()  # sending is done: from here this command is an ordinary wait
                     # Same connection: nothing the other side sends after the last bubble falls in a gap.
                     try:
-                        waited = _wait_on_session(args, session, target, since, read_after_send, wait_info, keep_event=other_event)
+                        waited = _wait_on_session(args, session, target, since, read_after_send, wait_info,
+                                                  keep_event=other_event, send_turn=turn)
                     except KeyboardInterrupt:
                         waited = {"status": "stopped", "since": since, "new": []}
                     except Exception as exc:  # the bubbles are out: keep that in the report
@@ -6162,7 +6155,7 @@ WAIT_OK_STATUSES = ("new_messages", "stopped", "timed_out", "login_restored", "e
 SEND_TURN_POLL_SECONDS = 0.2
 
 
-def _connect_after_send_turn(helper, session, args, deadline):
+def _connect_after_send_turn(helper, session, args, deadline, *, watch_target=None):
     """Keep the original wait deadline while yielding to a sender and retrying a busy bridge."""
     def check_wait():
         if args.stop_file and args.stop_file.exists():
@@ -6170,7 +6163,8 @@ def _connect_after_send_turn(helper, session, args, deadline):
         if time.monotonic() >= deadline:
             raise ProductError("wait_timed_out", status="timed_out")
 
-    while helper.named_lock_exists(helper.send_turn_name(args.account)):
+    while (helper.named_lock_exists(helper.send_turn_name(args.account))
+           or (watch_target and helper.named_lock_exists(helper.waiter_name(args.account, watch_target)))):
         check_wait()
         time.sleep(min(SEND_TURN_POLL_SECONDS, max(0, deadline - time.monotonic())))
     helper.start_when_free(session, seconds=min(helper.BRIDGE_WAIT_SECONDS, deadline - time.monotonic()),
@@ -6178,12 +6172,14 @@ def _connect_after_send_turn(helper, session, args, deadline):
     check_wait()
 
 
-def _wait_on_session(args, session, target, since, read, info, keep_event=lambda _event: True, *, deadline=None):
+def _wait_on_session(args, session, target, since, read, info, keep_event=lambda _event: True, *,
+                     deadline=None, send_turn=None):
     import wechat_helper as helper
     import wechat_wait
 
     if deadline is None:
         deadline = time.monotonic() + args.max_minutes * 60
+    matching_only = bool(_watch_query(args))
 
     def event(seconds):
         if args.stop_file and args.stop_file.exists():
@@ -6192,7 +6188,7 @@ def _wait_on_session(args, session, target, since, read, info, keep_event=lambda
             # One connection per WeChat process: step aside, then let the record cover the gap.
             info["steppedAsideForSend"] = info.get("steppedAsideForSend", 0) + 1
             session.close()
-            _connect_after_send_turn(helper, session, args, deadline)
+            _connect_after_send_turn(helper, session, args, deadline, watch_target=target if matching_only else None)
             return [{"resync": True}]
         receipt = session.execute({"action": "receive", "seconds": seconds, "limit": 100})
         if receipt.get("dropped"):
@@ -6201,17 +6197,20 @@ def _wait_on_session(args, session, target, since, read, info, keep_event=lambda
         if events and "firstEventReceivedAt" not in info:
             info["firstEventReceivedAt"], info["firstEventId"] = events[0]["received_at"], str(events[0].get("native_message_id") or "")
         return events
-    # Lets a send on this chat know the wait carries on after it.
-    presence = helper.NamedLock(helper.waiter_name(args.account, target))
+    # Only an unfiltered wait can take over delivery of arbitrary replies.
+    presence = None if matching_only else helper.NamedLock(helper.waiter_name(args.account, target))
     try:
+        if send_turn is not None:
+            send_turn.close()  # publish the waiter before a yielding watch starts reconnecting
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return {"status": "timed_out", "since": since, "new": []}
         return wechat_wait.wait_new(since=since, read=read, event=event, settle_seconds=args.settle_seconds,
                                     max_minutes=remaining / 60, include_self=args.include_self,
-                                    matching_only=bool(_watch_query(args)))
+                                    matching_only=matching_only)
     finally:
-        presence.close()
+        if presence is not None:
+            presence.close()
 
 
 def _finish_wait(result, read, *, matching_only=False):
@@ -6282,7 +6281,7 @@ def command_wait_new(args):
                 if login == "logged_in":
                     deadline = time.monotonic() + args.max_minutes * 60
                     try:
-                        _connect_after_send_turn(helper, session, args, deadline)
+                        _connect_after_send_turn(helper, session, args, deadline, watch_target=target if watch else None)
                     except ProductError as exc:
                         if exc.details.get("status") not in ("timed_out", "stopped"):
                             raise

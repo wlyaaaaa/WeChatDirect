@@ -38,6 +38,21 @@ def evidence(reader, chat, message, by_server):
     return {"atSelf": at_self, "atUsers": users or [], "quoteRole": quote_role}
 
 
+def message_text(message, group):
+    text = str(message.get("content") or "")
+    if group and message.get("type", "text") == "text" and "\n" in text:
+        header, _, body = text.partition("\n")
+        header = header.removesuffix("\r")
+        sender = message.get("senderUsername")
+        # An incoming group row can have a proven direction but no Name2Id entry.
+        # Keep ordinary headings and the untouched receipt, ignoring only a native envelope.
+        if sender and header == sender + ":":
+            return body
+        if not sender and message.get("senderRole") == "other" and re.fullmatch(r"wxid_[A-Za-z0-9_-]+:", header):
+            return body
+    return text
+
+
 def match_page(reader, chat, scanned, contacts, query, normalize):
     group = chat.casefold().endswith("@chatroom")
     aliases = set()
@@ -52,27 +67,24 @@ def match_page(reader, chat, scanned, contacts, query, normalize):
         if role != "other":
             gaps["unknownSender"] += role not in ("self", "system")
             continue
-        text = str(message.get("content") or "")
-        if group and message.get("senderUsername"):
-            text = text.removeprefix(message["senderUsername"] + ":\n")
-        text = normalize(text)
+        text = normalize(message_text(message, group))
         names = [name for name in query["names"] if name in text]
         topics = [words for words in query["topics"] if all(word in text for word in words.split())]
         if not (names or topics or query["me"]):
             continue
         facts = evidence(reader, chat, message, by_server)
+        if facts["quoteRole"] == "unknown":
+            gaps["unknownQuote"] += 1
         reasons = []
         if query["me"]:
             if facts["atSelf"] is True:
                 reasons.append("native_at_self")
             elif group and facts["atSelf"] is None and "@" in text:
                 gaps["unverifiedAtText"] += 1
-                if any(re.search(r"(?<!\w)@" + re.escape(alias) + r"(?!\w)", text) for alias in aliases):
+                if any(re.search(r"(?<![a-z0-9._%+-])@" + re.escape(alias) + r"(?!\w)", text) for alias in aliases):
                     reasons.append("at_text_clue")
             if facts["quoteRole"] == "self":
                 reasons.append("quoted_self")
-            elif facts["quoteRole"] == "unknown":
-                gaps["unknownQuote"] += 1
         if names:
             reasons.append("name_text")
         if topics:

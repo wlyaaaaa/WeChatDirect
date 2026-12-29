@@ -11,6 +11,23 @@ from test_wechat_paced import Clock
 
 
 class WaitTests(unittest.TestCase):
+    def test_group_text_clue_missing_quote_and_unmapped_sender_envelope(self):
+        reader = mock.Mock()
+        reader._is_self_username.return_value = True
+        reader.fetch_message_by_server_id.return_value = None
+        members = {"mine": {"sessionType": "group_member", "nickname": "小林"}}
+        def matches(text, me=False, **fields):
+            msg = {"senderRole": "other", "type": "text", "content": text, **fields}
+            return cli.match_page(reader, "room@chatroom", [msg], members,
+                                  {"me": me, "names": [], "topics": ["hello", "例会"]}, cli._normalize_name)
+        hits, _ = matches("请@小林 确认", me=True)
+        self.assertEqual(hits[0][1]["reasons"], ["at_text_clue"])
+        hits, gaps = matches("例会", quote={"platformMessageId": "99"})
+        self.assertEqual((hits[0][1]["quoteRole"], gaps["unknownQuote"]), ("unknown", 1))
+        self.assertFalse(matches("wxid_hello:\n收到")[0])
+        for body in ("hello:\n收到", "说明：wxid_hello:\n收到", "wxid_hello:\nhello"):
+            self.assertEqual(matches(body)[0][0][0]["content"], body)
+
     def run_wait(self, events=lambda _t: [], read=lambda: [], **options):
         clock = Clock()
         def event(seconds):
@@ -25,6 +42,25 @@ class WaitTests(unittest.TestCase):
         self.assertEqual((result["status"], result["waitedSeconds"]), ("new_messages", 26))
         self.assertEqual(result["new"], [])
         self.assertEqual(read.call_count, 2)  # connect, then the record check just before waking
+
+    def test_filtered_batch_checks_for_delayed_record_of_last_event(self):
+        clock = Clock()
+        events = [1001, 1015.9]
+        reads = []
+        def event(seconds):
+            if events and events[0] <= clock.now() + seconds:
+                clock.sleep(events.pop(0) - clock.now())
+                return [{"is_self": False}]
+            clock.sleep(seconds)
+            return []
+        def read():
+            reads.append(clock.now())
+            return [] if clock.now() < 1020 else [{"createTime": 1015, "senderRole": "other"}]
+        result = wait_new(since=999, read=read, event=event, now=clock.now, sleep=clock.sleep,
+                          max_minutes=1, matching_only=True)
+        self.assertEqual(result["status"], "new_messages")
+        self.assertLessEqual(result["waitedSeconds"], 32)
+        self.assertLessEqual(len(reads), 4)
 
     def test_after_stepping_aside_own_bubbles_do_not_wake(self):
         bubbles = [{"createTime": 1005, "senderRole": "self", "content": "mine"}]

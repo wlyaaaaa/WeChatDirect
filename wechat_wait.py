@@ -32,6 +32,7 @@ def wait_new(*, since, read, event=None, settle_seconds=15, max_minutes=1440,
     deadline = started + max_minutes * 60
     cap = max(60, settle_seconds)
     first = last = None
+    last_inbound = None
     new, extra = [], {}
     status = "read_failed"
     def wakes(messages):
@@ -70,10 +71,10 @@ def wait_new(*, since, read, event=None, settle_seconds=15, max_minutes=1440,
                         break
                     latest = []
                 if matching_only and not latest:
-                    # Events are hints. Ignore unrelated bursts and allow one
-                    # delayed check in case the last row has not landed yet.
+                    # A later event may have arrived just before this batch
+                    # closed. Give it a full quiet window for its row to land.
                     first = last = None
-                    recheck_at = now() + RECHECK_SECONDS
+                    recheck_at = max(now() + RECHECK_SECONDS, (last_inbound or 0) + settle_seconds)
                     continue
                 if latest:
                     new = latest
@@ -86,6 +87,9 @@ def wait_new(*, since, read, event=None, settle_seconds=15, max_minutes=1440,
                 recheck_at = None
                 if first is None:
                     recheck()
+                    if matching_only and first is not None and last_inbound is not None and current >= last_inbound + settle_seconds:
+                        status = "new_messages"
+                        break
                     continue
             due = min(deadline, current + 1, min(last + settle_seconds, first + cap) if first is not None else deadline)
             events = event(max(0, due - current)) if event else sleep(max(0, due - current)) or []
@@ -102,8 +106,11 @@ def wait_new(*, since, read, event=None, settle_seconds=15, max_minutes=1440,
                     # The event only hints: recheck so an unmatched self echo cannot swallow the other side's message.
                     first = last = None
                     recheck_at = now() + RECHECK_SECONDS
-                elif first is None or not matching_only:
-                    last = now()
+                else:
+                    last_inbound = now()
+                    if matching_only and first is not None:
+                        continue
+                    last = last_inbound
                     if first is None:
                         first = last
     except Exception as exc:

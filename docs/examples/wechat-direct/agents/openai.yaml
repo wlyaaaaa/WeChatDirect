@@ -1,0 +1,4 @@
+interface:
+  display_name: "WeChatDirect"
+  short_description: "搜微信聊天、读上下文与媒体、按授权分步收发与后台盯聊"
+  default_prompt: "Use $wechat-direct to read a contact's latest WeChat context and answer in plain language."

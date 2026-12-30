@@ -17,6 +17,7 @@ WeChatDirect 供 AI 在 Windows 电脑上查微信。可以跨主副号的群聊
 | `helper` 安装配置、单次发送、群动作、`send-paced` 与轮次让路、`session`、`--realtime` 15 秒交付与 11-15 真机验收、好友申请与回执边界 | [原生 helper 与实时会话](usage/helper-and-realtime.md) |
 | `wait-new` 后台等新消息、`--wait-login`、访问门控、停止方式及 `--watch-me`/`--watch-name`/`--watch-topic` 筛选 | [后台等新消息与按次筛选](usage/wait-new-and-watch.md) |
 | 归档事务、`recover-export`、`repair-media`、`message-part`、`temp-status` 与异常边界 | [恢复与结果边界](RECOVERY.md) |
+| 给 Codex 等 AI 宿主使用的脱敏 Skill 模板（含 `agents/openai.yaml`） | [WeChatDirect Skill 示例](examples/wechat-direct/SKILL.md) |
 
 ## 先了解边界
 
